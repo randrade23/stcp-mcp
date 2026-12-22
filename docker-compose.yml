@@ -1,0 +1,55 @@
+# Local use of this repo alone: the API plus the MCP server (Streamable HTTP) on http://localhost:8795/mcp
+services:
+  api:
+    build:
+      context: .
+      target: api
+    image: stcp-mcp-api
+    restart: unless-stopped
+    mem_limit: 256m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      # The held timetables, so a restart keeps them when the operator's file has changed or its site is down.
+      STCP_DATA_DIR: /data
+    volumes:
+      - feeds:/data
+    # Not published: only the MCP server is reachable from the host.
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:8790/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      # The health check never touches a data source, so the API is healthy at once.
+      start_period: 20s
+
+  server:
+    build:
+      context: .
+      target: server
+    image: stcp-mcp-server
+    restart: unless-stopped
+    mem_limit: 128m
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      STCP_API_URL: http://api:8790
+      # MCP_HTTP_TOKEN: change-me   # optional: require "Authorization: Bearer ..." on /mcp
+    ports:
+      # This machine only. To reach it from elsewhere, set MCP_HTTP_TOKEN and put TLS in front.
+      - "127.0.0.1:8795:8795"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/nodejs/bin/node", "-e", "fetch('http://127.0.0.1:8795/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  # Operator data with no stated licence: local only.
+  feeds:

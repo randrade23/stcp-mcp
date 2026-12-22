@@ -1,0 +1,11 @@
+[
+  "find_stops",
+  "get_lines",
+  "get_departures",
+  "get_line_schedule",
+  "get_trip",
+  "plan_trip",
+  "plan_trips",
+  "get_fare",
+  "get_line_status"
+]
