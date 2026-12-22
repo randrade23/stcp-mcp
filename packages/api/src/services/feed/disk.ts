@@ -3,7 +3,7 @@
  * since replaced its file or its site is down. Nothing here is ever fatal: a directory that is missing, read-only,
  * full or damaged only means there is no copy, and a log line.
  *
- * The files are the operator's data, for which no licence is stated: keep the directory out of images and git.
+ * Keep the directory out of images and git.
  */
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -40,7 +40,7 @@ function isSaved(v: unknown): v is SavedFeed {
     !!s &&
     typeof s.digest === "string" &&
     /^[0-9a-f]{64}$/.test(s.digest) &&
-    (s.source === "operator" || s.source === "extra" || s.source === "portal") &&
+    (s.source === "portal" || s.source === "extra") &&
     typeof s.current === "boolean" &&
     text(s.url) &&
     text(s.etag) &&

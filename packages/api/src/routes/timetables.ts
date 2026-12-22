@@ -1,10 +1,10 @@
-/** Departures, line schedules and trips, all by the timetable. */
+/** Departures and trips (the timetable with the buses on the road) and line schedules (the timetable). */
 import { zValidator } from "@hono/zod-validator";
 import { Hono } from "hono";
 import { z } from "zod";
-import { isTime } from "../lib/time.js";
+import { isTime, lisbonNow } from "../lib/time.js";
 import { dateParam, validationHook } from "../lib/validate.js";
-import { departureBoard } from "../services/departures.js";
+import { departureBoard, liveAt } from "../services/departures.js";
 import { compactSchedule, lineSchedule } from "../services/schedule.js";
 import { tripDetail } from "../services/trips.js";
 import type { RouteDeps } from "./types.js";
@@ -21,27 +21,28 @@ const limit = z
   .transform(Number)
   .optional();
 
-export function timetableRoutes({ feeds, now }: RouteDeps) {
+export function timetableRoutes({ feeds, now, live }: RouteDeps) {
   const routes = new Hono();
 
-  routes.get("/stops/:id/departures", zValidator("query", z.object({ date, after, line: z.string().optional(), direction, to: z.string().optional(), limit }), validationHook), async (c) => {
+  routes.get("/stops/:id/departures", zValidator("query", z.object({ date, after, line: z.string().optional(), limit }), validationHook), async (c) => {
     const q = c.req.valid("query");
     const t = now();
-    return c.json(
-      await departureBoard(feeds, c.req.param("id"), dateParam(q.date, t), { after: q.after, line: q.line, direction: q.direction, to: q.to, limit: q.limit, now: t }),
-    );
+    return c.json(await departureBoard(feeds, live, c.req.param("id"), dateParam(q.date, t), { after: q.after, line: q.line, limit: q.limit, now: t }));
   });
 
   routes.get("/lines/:line/schedule", zValidator("query", z.object({ date, direction, stop: z.string().optional(), compact: z.enum(["0", "1"]).optional() }), validationHook), async (c) => {
     const q = c.req.valid("query");
-    const schedule = await lineSchedule(feeds, c.req.param("line"), dateParam(q.date, now()), { direction: q.direction, stop: q.stop });
+    const t = now();
+    const day = dateParam(q.date, t);
+    const matchesLiveService = day === lisbonNow(t).date ? (await liveAt(live, t)).matchesTimetable : null;
+    const schedule = await lineSchedule(feeds, c.req.param("line"), day, { direction: q.direction, stop: q.stop, matchesLiveService });
     return c.json(q.compact === "1" ? compactSchedule(schedule) : schedule);
   });
 
   routes.get("/trips/:tripId", zValidator("query", z.object({ date }), validationHook), async (c) => {
     const q = c.req.valid("query");
     const t = now();
-    return c.json(await tripDetail(feeds, c.req.param("tripId"), dateParam(q.date, t), { now: t, dateGiven: !!q.date }));
+    return c.json(await tripDetail(feeds, live, c.req.param("tripId"), dateParam(q.date, t), { now: t, dateGiven: !!q.date }));
   });
 
   return routes;

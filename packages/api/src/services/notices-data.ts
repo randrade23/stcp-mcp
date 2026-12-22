@@ -1,22 +1,34 @@
 /**
- * The operator's announcements of special service days that the timetable feed does not know about. Reviewed by hand;
- * see docs/data-sources.md ("Service notices") for how to add one. `text` is in our own words, never copied.
+ * The operator's announcements of special service days that the timetable feed may not reflect. Reviewed by hand. To
+ * add one: give the announcement's page as `sourceUrl`, say it in our own words in `text` (never copied), and add a
+ * rule only for what the published timetable can contradict.
  */
 import type { Notice } from "./notices.js";
 
+/** The lines of Vila Nova de Gaia, whose schools break later. */
+const GAIA = ["900", "901", "902", "903", "904", "905", "906", "907"];
+/** The night lines announced for the early hours of 25 December. */
+const NIGHT = ["1M", "3M", "4M", "5M", "7M", "10M"];
+/** How the feed's ids for a school-day service start, e.g. "UTIL ESCOLAR:FLUXO 3 20261210". */
+const SCHOOL_DAY = "UTIL ESCOLAR";
+
 export const NOTICES: readonly Notice[] = [
   {
-    id: "natal-2026",
-    sourceUrl: "https://www.metrodoporto.pt/pages/630?news_id=665",
-    publishedAt: "2026-12-21",
+    id: "ferias-natal-2026",
+    sourceUrl: "https://stcp.pt/pt/noticias/stcp-ajusta-horarios-durante-as-ferias-escolares-e-a-epoca-de-natal",
+    publishedAt: "2026-12-16",
     text:
-      "Natal 2026: a 24 de dezembro o STCP fecha mais cedo, ficando encerrado às 21h00, com as últimas viagens a saírem dos términos entre as 20h00 e as 20h25. " +
-      "A 25 de dezembro o serviço só começa por volta das 09h00 (primeiras partidas às 08h36 da Póvoa de Varzim e às 09h10 do Aeroporto) e segue o horário de feriado. " +
-      "As horas listadas vêm do horário de feriado e podem não coincidir com as primeiras partidas anunciadas.",
+      "Horários de férias escolares de 16 de dezembro de 2026 a 4 de janeiro de 2027 em todas as linhas; nas linhas 900 a 907 (Vila Nova de Gaia) só a partir de 21 de dezembro. " +
+      "24 de dezembro: madrugada normal, durante o dia horário de sábado, serviço reduzido progressivamente a partir das 19h30 e, depois das 21h00, só as linhas 200, 204, 205, 305, 500, 502, 600, 602, 700, 701, 702, 800, 801, 901 e 905. " +
+      "25 de dezembro: de madrugada só as linhas 1M, 3M, 4M, 5M, 7M e 10M; de dia horário de domingo e feriado, com as primeiras viagens a partir das 07h00.",
     rules: [
-      { serviceDate: "2026-12-24", lastStart: "20:25", uncertain: { startFrom: "20:00", callsAfter: "21:00" } },
-      // 5782 is Aeroporto.
-      { serviceDate: "2026-12-25", firstStart: "08:36", stops: { "5782": { firstStart: "09:10" } }, uncertain: { startBefore: "09:10" } },
+      { from: "2026-12-16", until: "2027-01-04", exceptLines: GAIA, service: SCHOOL_DAY },
+      { from: "2026-12-21", until: "2027-01-04", lines: GAIA, service: SCHOOL_DAY },
+      // Christmas Eve runs as a Saturday: a weekday service after the small hours contradicts that.
+      { from: "2026-12-24", until: "2026-12-24", service: "UTIL", startFrom: "05:00" },
+      // An ordinary Saturday service knows nothing of the evening reduction.
+      { from: "2026-12-24", until: "2026-12-24", service: "SABADO", callsAfter: "19:30" },
+      { from: "2026-12-25", until: "2026-12-25", exceptLines: NIGHT, startBefore: "07:00" },
     ],
   },
 ];

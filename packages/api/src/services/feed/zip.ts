@@ -1,14 +1,15 @@
 /**
  * A small zip reader that trusts nothing the file says about itself: what is unpacked is capped by the larger of the
  * declared and the actual size, and an archive that disagrees with itself is refused. (ZIP64 and encryption are not
- * supported: the feed is under 1 MB.)
+ * supported: the feed is a few MB.)
  */
-import { inflateRawSync } from "node:zlib";
+import { promisify } from "node:util";
+import { inflateRaw, inflateRawSync } from "node:zlib";
 import { UpstreamError } from "../../lib/errors.js";
 
-/** The operator's zip is 0.4 MB, 2.4 MB unpacked: these leave room to grow and stop a zip bomb. */
-export const MAX_ZIP_BYTES = 8 * 1024 * 1024;
-export const MAX_UNZIPPED_BYTES = 40 * 1024 * 1024;
+/** STCP's zips are 6 MB (one was 10), 46 MB unpacked, of which we read 42: room to grow, and a stop to a zip bomb. */
+export const MAX_ZIP_BYTES = 24 * 1024 * 1024;
+export const MAX_UNZIPPED_BYTES = 128 * 1024 * 1024;
 const MAX_ENTRIES = 1000;
 
 interface ZipEntry {
@@ -53,31 +54,54 @@ function centralDirectory(zip: Uint8Array): ZipEntry[] {
   throw unreadable();
 }
 
-function contents(zip: Uint8Array, e: ZipEntry): Uint8Array {
+/** The entry's compressed bytes. */
+function packedBytes(zip: Uint8Array, e: ZipEntry): Uint8Array {
   const v = new DataView(zip.buffer, zip.byteOffset, zip.byteLength);
   if (e.encrypted || e.offset + 30 > zip.length || v.getUint32(e.offset, true) !== 0x04034b50) throw unreadable();
   const start = e.offset + 30 + v.getUint16(e.offset + 26, true) + v.getUint16(e.offset + 28, true);
   if (start + e.compressedSize > zip.length) throw unreadable();
-  const packed = zip.subarray(start, start + e.compressedSize);
-  if (e.method === 0) return packed;
-  if (e.method !== 8) throw unreadable();
-  let out: Uint8Array;
-  try {
-    out = inflateRawSync(packed, { maxOutputLength: Math.max(e.size, 1) });
-  } catch (err) {
-    throw (err as { code?: string }).code === "ERR_BUFFER_TOO_LARGE" ? inconsistent() : unreadable();
-  }
+  if (e.method !== 0 && e.method !== 8) throw unreadable();
+  return zip.subarray(start, start + e.compressedSize);
+}
+
+const inflateError = (err: unknown) => ((err as { code?: string }).code === "ERR_BUFFER_TOO_LARGE" ? inconsistent() : unreadable());
+
+function checked(out: Uint8Array, e: ZipEntry): Uint8Array {
   if (out.length !== e.size) throw inconsistent();
   return out;
 }
 
+function contents(zip: Uint8Array, e: ZipEntry): Uint8Array {
+  const packed = packedBytes(zip, e);
+  if (e.method === 0) return packed;
+  let out: Uint8Array;
+  try {
+    out = inflateRawSync(packed, { maxOutputLength: Math.max(e.size, 1) });
+  } catch (err) {
+    throw inflateError(err);
+  }
+  return checked(out, e);
+}
+
+/** As `contents`, inflating off the main thread. */
+async function contentsAsync(zip: Uint8Array, e: ZipEntry): Promise<Uint8Array> {
+  const packed = packedBytes(zip, e);
+  if (e.method === 0) return packed;
+  let out: Uint8Array;
+  try {
+    out = await promisify(inflateRaw)(packed, { maxOutputLength: Math.max(e.size, 1) });
+  } catch (err) {
+    throw inflateError(err);
+  }
+  return checked(out, e);
+}
+
 const basename = (name: string) => name.slice(name.lastIndexOf("/") + 1);
 
-/** The text of the wanted files (matched by name, in any folder). */
-export function unzipText(zip: Uint8Array, wanted: ReadonlySet<string>, maxBytes = MAX_UNZIPPED_BYTES): Map<string, string> {
+/** The wanted entries (matched by name, in any folder), checked against the size cap before anything is unpacked. */
+function choose(zip: Uint8Array, wanted: ReadonlySet<string>, maxBytes: number): Map<string, ZipEntry> {
   const chosen = new Map<string, ZipEntry>();
   let total = 0;
-  // Every check that can be made from the directory is made before anything is unpacked.
   for (const e of centralDirectory(zip)) {
     const name = basename(e.name);
     if (!wanted.has(name)) continue;
@@ -87,7 +111,25 @@ export function unzipText(zip: Uint8Array, wanted: ReadonlySet<string>, maxBytes
     if (total > maxBytes) throw new UpstreamError("The GTFS zip is too large when unpacked.");
     chosen.set(name, e);
   }
-  return new Map([...chosen].map(([name, e]) => [name, new TextDecoder("utf-8", { ignoreBOM: true }).decode(contents(zip, e))]));
+  return chosen;
+}
+
+/** The bytes of the wanted files. */
+export function unzipBytes(zip: Uint8Array, wanted: ReadonlySet<string>, maxBytes = MAX_UNZIPPED_BYTES): Map<string, Uint8Array> {
+  return new Map([...choose(zip, wanted, maxBytes)].map(([name, e]) => [name, contents(zip, e)]));
+}
+
+export async function unzipBytesAsync(zip: Uint8Array, wanted: ReadonlySet<string>, maxBytes = MAX_UNZIPPED_BYTES): Promise<Map<string, Uint8Array>> {
+  const out = new Map<string, Uint8Array>();
+  for (const [name, e] of choose(zip, wanted, maxBytes)) out.set(name, await contentsAsync(zip, e));
+  return out;
+}
+
+export const decodeText = (bytes: Uint8Array) => new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+
+/** The text of the wanted files. */
+export function unzipText(zip: Uint8Array, wanted: ReadonlySet<string>, maxBytes = MAX_UNZIPPED_BYTES): Map<string, string> {
+  return new Map([...unzipBytes(zip, wanted, maxBytes)].map(([name, bytes]) => [name, decodeText(bytes)]));
 }
 
 /**

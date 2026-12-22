@@ -1,22 +1,26 @@
 import { AppError, badRequest, notFound, UpstreamError } from "../../lib/errors.js";
 import { haversineMeters } from "../../lib/geo.js";
-import { addDays, DAY_START, epochToLisbonIso, epochToLisbonTime, lisbonNow, lisbonToEpoch } from "../../lib/time.js";
-import { type FeedMeta, type FeedStore, serviceDays, type Stop, type Timetable } from "../feed/index.js";
-import { looksLikeCoordinates, parseLatLon, type PlaceResolver, type ResolvedPlace, stopNamed } from "../places.js";
-import { noticeField, type NoticeRef, noticesFor } from "../notices.js";
-import { feedRef, TIMETABLE_ONLY } from "../schedule.js";
-import { buildNetwork, type Network, type NetworkFeeds, walkMetres, walkSeconds, type WalkModel } from "./network.js";
+import { addDays, epochToLisbonIso, epochToLisbonTime, lisbonNow, lisbonToEpoch } from "../../lib/time.js";
+import { lineNameOf, liveAt } from "../departures.js";
+import { type FeedStore, serviceDays, type Stop, type Timetable } from "../feed/index.js";
+import type { LiveData } from "../live/types.js";
+import { noticeField, type NoticeRef } from "../notices.js";
+import { type TimetableRef, timetableRef } from "../schedule.js";
+import { looksLikeCoordinates, parseLatLon, type PlaceResolver, type ResolvedPlace, stopsNamed } from "../places.js";
+import { findBackups } from "./backups.js";
+import { arrAt, buildNetwork, depAt, type Network, type NetworkFeeds, walkMetres, walkSeconds, type WalkModel } from "./network.js";
+import { withLive } from "./overlay.js";
 import type { Endpoint, SearchOptions } from "./raptor.js";
-import { type Option, search } from "./search.js";
+import { type CloserRule, type Option, search, walkLess } from "./search.js";
 
-/** Journey planning on the metro, by the timetable only. */
+/** Journey planning on STCP buses: the published timetable, with the buses on the road where their estimates say. */
 
 export interface PlannerOptions extends WalkModel, SearchOptions {
   /** Walk to the first / from the last stop, up to this far (straight line). */
   maxWalkM: number;
   maxTransfers: number;
   limit: number;
-  /** At a place or "lat,lon" end, the most a shorter walk on the same train may cost in time (see `walkLess`). */
+  /** At a place or "lat,lon" end, the most a shorter walk on the same bus may cost in time (see `walkLess`). */
   closerStopToleranceSeconds: number;
   /** The least a walk must shorten by for that. */
   closerStopMinSavedM: number;
@@ -26,8 +30,9 @@ export const PLANNER_DEFAULTS: PlannerOptions = {
   walkSpeedMps: 1.2,
   detourFactor: 1.3,
   minChangeSeconds: 120,
-  maxChangeWaitSeconds: 60 * 60,
+  maxChangeWaitSeconds: 90 * 60,
   transferRadiusM: 400,
+  sameSpotM: 15,
   maxWalkM: 800,
   maxTransfers: 2,
   limit: 5,
@@ -39,20 +44,23 @@ export const PLANNER_DEFAULTS: PlannerOptions = {
 export const MAX_DESTINATIONS = 12;
 /** Itineraries per destination when planMany is not told. */
 const MANY_DEFAULT_LIMIT = 3;
-const PROVIDER = "metro";
-/** Options leave within this long after `after`; later than that, the answer says there is no metro until then. */
-export const HORIZON_S = 2 * 3600;
-/** For another date with no `after`: from DAY_START, far enough to reach the first trains. */
-export const DAY_START_HORIZON_S = 4 * 3600;
-/** How far ahead the first journey is looked for when none leaves within the horizon. */
-const NEXT_SEARCH_S = 26 * 3600;
+const PROVIDER = "stcp";
+/** Options leave within this long after `after`. */
+export const HORIZON_S = 4 * 3600;
+/** Live times are used when the search starts between this long before now... */
+const LIVE_GRACE_S = 10 * 60;
+/** ...and this long after it: further ahead no bus on the road matters. */
+const LIVE_AHEAD_S = 3 * 3600;
 /** Networks kept, one per query date. */
-const MAX_NETWORKS = 4;
+const MAX_NETWORKS = 2;
+/** A stop code, so that a mistyped one is not looked up as a place. */
+const STOP_CODE = /^[0-9A-Z]{2,5}\d$/;
 
 export interface PlaceRef {
   type: "stop" | "place";
-  id?: string;
   stopId?: string;
+  /** Set instead of stopId when a name is shared by several poles there: the journey may use any of them. */
+  stopIds?: string[];
   name: string;
   area?: string;
   latitude: number;
@@ -62,8 +70,6 @@ export interface PlaceRef {
 }
 
 export interface StopRef {
-  id: string;
-  /** Same as id: the name unir-mcp's walk legs use. */
   stopId: string;
   name: string;
 }
@@ -71,20 +77,28 @@ export interface StopRef {
 export type Leg =
   | { mode: "walk"; from: PlaceRef | StopRef; to: PlaceRef | StopRef; distanceM: number; minutes: number }
   | {
-      mode: "metro";
+      mode: "bus";
       line: string;
+      lineName: string | null;
       headsign: string;
       tripId: string;
       serviceDate: string;
       from: StopRef;
       to: StopRef;
+      /** By the timetable (a live-only bus: by its own schedule). */
       departureTime: string;
       departure: string;
       arrivalTime: string;
       arrival: string;
       stops: number;
-      realtime: false;
-      /** A service notice makes it doubtful that this train runs as far as `to`. */
+      realtime: {
+        estimatedDepartureTime: string | null;
+        departureDelayMinutes: number | null;
+        estimatedArrivalTime: string | null;
+        arrivalDelayMinutes: number | null;
+      } | null;
+      estimateSource?: "position";
+      /** Timetable only, and a notice or the buses on the road make it doubtful. */
       uncertain?: true;
     };
 
@@ -94,58 +108,52 @@ export interface Itinerary {
   arriveTime: string;
   arrive: string;
   durationMinutes: number;
-  /** Trains taken; 0 when walking all the way. */
-  rides: number;
+  /** Buses taken; 0 when walking all the way. */
+  buses: number;
   transfers: number;
   walkM: number;
   legs: Leg[];
 }
 
-/** What every answer says about where it comes from. */
-export interface Origin {
-  realtime: false;
-  source: "timetable";
-  feed: Pick<FeedMeta, "source" | "validFrom" | "validUntil">;
-  /** Set when the day before is not available, so trains still running after midnight may be missing. */
-  warning?: string;
-  /** The operator's announcements about the dates the answer rests on. */
-  notices?: NoticeRef[];
-}
-
-export interface Outcome {
-  itineraries: Itinerary[];
-  /** When no train leaves within the horizon: the first journey after it, if the timetable has one. */
-  nextJourney?: Itinerary;
-  note?: string;
-}
-
-export interface TripPlan extends Outcome, Origin {
-  provider: string;
-  from: PlaceRef;
-  to: PlaceRef;
-  otherPlaces?: { from?: ResolvedPlace[]; to?: ResolvedPlace[] };
+/** What every answer says about what it rests on. */
+export interface Basis {
   date: string;
   after: string;
+  timetable: TimetableRef;
+  /** applied: the search used live times of the buses on the road (liveTrips of them). */
+  realtime: { applied: boolean; liveTrips: number; partial?: true };
+  /** Set when the day before is not available, so buses still running after midnight may be missing. */
+  warning?: string;
+  notices?: NoticeRef[];
   assumptions: PlannerOptions;
 }
 
-export interface DestinationResult extends Outcome {
+export interface TripPlan extends Basis {
+  from: PlaceRef;
+  to: PlaceRef;
+  otherPlaces?: { from?: ResolvedPlace[]; to?: ResolvedPlace[] };
+  itineraries: Itinerary[];
+  /** Buses that leave before itineraries[backupFor] and arrive later, each with its best way on. */
+  backups: (Itinerary & { backupFor: number })[];
+  note?: string;
+}
+
+export interface DestinationResult {
   /** The destination as given. */
   to: string;
   /** Where it was resolved to; absent when it could not be. */
   destination?: PlaceRef;
   otherPlaces?: ResolvedPlace[];
+  itineraries: Itinerary[];
+  note?: string;
   /** This destination failed; the others are unaffected. */
   error?: { code: string; message: string; details?: unknown };
 }
 
-export interface TripPlans extends Origin {
+export interface TripPlans extends Basis {
   provider: string;
   from: PlaceRef;
   otherPlaces?: ResolvedPlace[];
-  date: string;
-  after: string;
-  assumptions: PlannerOptions;
   /** One per destination, in input order. */
   results: DestinationResult[];
 }
@@ -174,11 +182,10 @@ interface Context {
   o: PlannerOptions;
   net: Network;
   t0: number;
-  horizon: number;
   date: string;
-  nextCovered: boolean;
-  origin: Origin;
   current: Timetable;
+  matches: boolean | null;
+  basis: Omit<Basis, "notices">;
 }
 
 export class PlannerService {
@@ -188,33 +195,41 @@ export class PlannerService {
     private readonly feeds: FeedStore,
     private readonly now: () => number,
     private readonly places: PlaceResolver,
+    private readonly live: LiveData,
   ) {}
 
   async plan(req: PlanRequest): Promise<TripPlan> {
     const c = await this.context(req, PLANNER_DEFAULTS.limit);
     const [from, to] = await Promise.all([this.end(req.from, c), this.end(req.to, c)]);
-    if (sameStop(from, to)) throw badRequest("SAME_STOP", "Origin and destination are the same stop.");
+    if (sameStop(from, to)) throw badRequest("SAME_ORIGIN_AND_DESTINATION", "Origin and destination are the same stop.");
     const unreachable = noStops(from, c.o) ?? noStops(to, c.o);
-    const walk = walkOption(from.ref, to.ref, c);
-    if (unreachable && !walk) throw unreachable;
-    const [outcome] = this.route(c, from, [to]);
+    if (unreachable && !walkOption(from.ref, to.ref, c)) throw unreachable;
+    const [options] = this.search(c, from, [to]);
+    const shown = this.rank(c, from, to, options!);
+    const itineraries = shown.map((x) => x.it);
+    const mains = shown.flatMap((x, index) => (x.option ? [{ option: x.option, index }] : []));
+    const rule = closer(c.o, from, [to]);
+    const backups = findBackups(c.net, from.stops, to.stops, mains, c.t0, c.o.maxTransfers + 1, c.o.limit, c.o, (start) => (j) =>
+      walkLess(c.net, j, rule.origin ? from.stops : null, rule.dests[0] ? to.stops : null, start, rule),
+    ).map(({ option, backupFor }) => ({ ...format(c, option, from.ref, to.ref), backupFor }));
     const otherPlaces =
       from.others.length || to.others.length
         ? { ...(from.others.length ? { from: from.others } : {}), ...(to.others.length ? { to: to.others } : {}) }
         : undefined;
     return {
-      provider: PROVIDER,
       from: from.ref,
       to: to.ref,
       ...(otherPlaces ? { otherPlaces } : {}),
-      ...header(c, [outcome!]),
-      ...outcome!,
+      ...header(c, [...itineraries, ...backups]),
+      itineraries,
+      backups,
+      ...(itineraries.length === 0 ? { note: noJourneyNote(c.o) } : {}),
     };
   }
 
   /**
    * One origin to several destinations, in input order. The origin is resolved once and the searches are shared; a
-   * destination that cannot be resolved gets its own error. Each result is what `plan` answers for it alone.
+   * destination that cannot be resolved gets its own error. Each result's itineraries are those `plan` finds for it.
    */
   async planMany(req: PlanManyRequest): Promise<TripPlans> {
     if (req.to.length === 0 || req.to.length > MAX_DESTINATIONS) {
@@ -233,7 +248,7 @@ export class PlannerService {
       const input = req.to[i]!;
       if ("error" in r) return void (results[i] = { to: input, itineraries: [], error: errorOf(r.error) });
       const failed = sameStop(from, r.end)
-        ? badRequest("SAME_STOP", "Origin and destination are the same stop.")
+        ? badRequest("SAME_ORIGIN_AND_DESTINATION", "Origin and destination are the same stop.")
         : !walkOption(from.ref, r.end.ref, c)
           ? (fromError ?? noStops(r.end, c.o))
           : undefined;
@@ -241,13 +256,27 @@ export class PlannerService {
       routed.push({ i, end: r.end });
     });
 
-    const outcomes = this.route(c, from, routed.map((r) => r.end));
+    const found = this.search(c, from, routed.map((r) => r.end));
     routed.forEach(({ i, end }, k) => {
-      results[i] = { to: req.to[i]!, destination: end.ref, ...(end.others.length ? { otherPlaces: end.others } : {}), ...outcomes[k]! };
+      const itineraries = this.rank(c, from, end, found[k]!).map((x) => x.it);
+      results[i] = {
+        to: req.to[i]!,
+        destination: end.ref,
+        ...(end.others.length ? { otherPlaces: end.others } : {}),
+        itineraries,
+        ...(itineraries.length === 0 ? { note: noJourneyNote(c.o) } : {}),
+      };
     });
-    return { provider: PROVIDER, from: from.ref, ...(from.others.length ? { otherPlaces: from.others } : {}), ...header(c, results), results };
+    return {
+      provider: PROVIDER,
+      from: from.ref,
+      ...(from.others.length ? { otherPlaces: from.others } : {}),
+      ...header(c, results.flatMap((r) => r.itineraries)),
+      results,
+    };
   }
 
+  /** What every search of one request shares: options, network (with live times when they matter) and the start time. */
   private async context(req: Omit<PlanRequest, "from" | "to">, defaultLimit: number): Promise<Context> {
     const o: PlannerOptions = {
       ...PLANNER_DEFAULTS,
@@ -256,25 +285,45 @@ export class PlannerService {
       limit: req.limit ?? defaultLimit,
     };
     const now = this.now();
+    const nowS = Math.floor(now / 1000);
     const days = await serviceDays(this.feeds, req.date);
     // The next morning is a bonus, so it never makes a request wait: if nothing loaded covers it, look for it in the
-    // background for later requests (on 31 December that may hang on a source for as long as its timeout).
+    // background for later requests (on the feed's last day that may hang on a source for as long as its timeout).
     const tomorrow = addDays(req.date, 1);
     const next = this.feeds.peek(tomorrow);
     if (!next) void this.feeds.forDate(tomorrow).catch(() => {});
-    const after = req.after ?? (req.date === lisbonNow(now).date ? undefined : DAY_START);
+
+    let net = this.network({ previous: days.previous, current: days.current, next });
+    let t0 = req.after ? lisbonToEpoch(req.date, req.after) / 1000 : req.date === lisbonNow(now).date ? nowS : lisbonToEpoch(req.date, "00:00") / 1000;
+    let matches: boolean | null = null;
+    const realtime: Basis["realtime"] = { applied: false, liveTrips: 0 };
+    // Buses on the road are where their estimates say. Nobody can leave in the past, so the search then starts no earlier than now.
+    if (t0 >= nowS - LIVE_GRACE_S && t0 <= nowS + LIVE_AHEAD_S) {
+      const snap = await liveAt(this.live, now);
+      matches = snap.matchesTimetable;
+      if (snap.status.available) {
+        const overlay = withLive(net, snap, nowS);
+        net = overlay.net;
+        realtime.applied = true;
+        realtime.liveTrips = overlay.liveTrips;
+        if (snap.status.partial) realtime.partial = true;
+        t0 = Math.max(t0, nowS);
+      }
+    }
     return {
       o,
-      net: this.network({ previous: days.previous, current: days.current, next }),
-      t0: after ? lisbonToEpoch(req.date, after) / 1000 : Math.floor(now / 1000),
-      horizon: after && !req.after ? DAY_START_HORIZON_S : HORIZON_S,
+      net,
+      t0,
       date: req.date,
-      nextCovered: next !== null,
       current: days.current.timetable,
-      origin: {
-        ...TIMETABLE_ONLY,
-        feed: feedRef(days.current.feed),
-        ...(days.previous ? {} : { warning: "No timetable for the day before is available: trains still running after midnight may be missing." }),
+      matches,
+      basis: {
+        date: req.date,
+        after: epochToLisbonIso(t0 * 1000),
+        timetable: timetableRef(days.current.feed, matches),
+        realtime,
+        ...(days.previous ? {} : { warning: "No timetable for the day before is available: buses still running after midnight may be missing." }),
+        assumptions: o,
       },
     };
   }
@@ -297,19 +346,19 @@ export class PlannerService {
   /** A stop id or name, "lat,lon" or a place, with the stops one can walk to from it. */
   private async end(input: string, c: Context): Promise<End> {
     const text = input.trim();
-    const { net } = c;
-    // A stop's name is that stop, looked up in the query date's own feed.
-    const stop = c.current.stop(text) ?? (looksLikeCoordinates(text) ? null : stopNamed(text, c.current.stops));
-    if (stop) return this.stopEnd(stop, c);
+    // An id is that pole, a name every pole bearing it there, looked up in the query date's own feed.
+    const exact = c.current.stop(text);
+    const named = exact ? [exact] : looksLikeCoordinates(text) ? [] : stopsNamed(text, c.current.stops);
+    if (named.length) return this.stopEnd(named, c);
     const byPoint = looksLikeCoordinates(text);
     if (byPoint && !parseLatLon(text)) throw badRequest("INVALID_REQUEST", "Those coordinates are out of range.");
-    if (/^\d+$/.test(text)) throw notFound("STOP_NOT_FOUND", "No stop has this id.", { id: text });
+    if (STOP_CODE.test(text)) throw notFound("STOP_NOT_FOUND", "No stop has this id. Search names with /stops?query= (find_stops).", { id: text });
     const located = await this.places.locate(text);
-    if (!located) throw notFound("PLACE_NOT_FOUND", 'No such place was found around the metro. Try another name or pass "lat,lon".');
-    const { name, area, latitude, longitude, partialMatch, stopId } = located.place;
-    // A stop with a context only geocoder answers can confirm ("Santo Ovídio, Gaia") is still that stop.
-    const confirmed = stopId ? c.current.stop(stopId) : undefined;
-    if (confirmed) return this.stopEnd(confirmed, c);
+    if (!located) throw notFound("PLACE_NOT_FOUND", 'No such place was found around the network. Try another name or pass "lat,lon".');
+    const { name, area, latitude, longitude, partialMatch, stopId, stopIds } = located.place;
+    // A stop with a context only geocoder answers can confirm ("Bolhão, Porto") is still that stop.
+    const confirmed = (stopIds ?? (stopId ? [stopId] : [])).flatMap((id) => c.current.stop(id) ?? []);
+    if (confirmed.length) return this.stopEnd(confirmed, c);
     const ref: PlaceRef = {
       type: "place",
       name,
@@ -322,11 +371,16 @@ export class PlannerService {
     return this.placeEnd(ref, located.otherPlaces, c);
   }
 
-  private stopEnd({ id, name, lat, lon }: Stop, { net }: Context): End {
-    const i = net.stopIndex.get(id)!;
-    const stops: Endpoint = new Map([[i, [0, 0]]]);
-    for (const w of net.footpaths[i]!) stops.set(w.to, [w.seconds, w.metres]);
-    return { ref: { type: "stop", id, stopId: id, name, latitude: lat, longitude: lon }, stops, others: [] };
+  private stopEnd(poles: Stop[], { net }: Context): End {
+    const own = poles.map((s) => net.stopIndex.get(s.id)!);
+    const stops: Endpoint = new Map(own.map((i) => [i, [0, 0]]));
+    for (const i of own) {
+      for (const w of net.footpaths[i]!) if (w.seconds < (stops.get(w.to)?.[0] ?? Infinity)) stops.set(w.to, [w.seconds, w.metres]);
+    }
+    const [first] = poles as [Stop, ...Stop[]];
+    const mean = (of: (s: Stop) => number) => poles.reduce((sum, s) => sum + of(s), 0) / poles.length;
+    const ids = poles.length === 1 ? { stopId: first.id } : { stopIds: poles.map((s) => s.id) };
+    return { ref: { type: "stop", ...ids, name: first.name, latitude: mean((s) => s.lat), longitude: mean((s) => s.lon) }, stops, others: [] };
   }
 
   private placeEnd(ref: PlaceRef, others: ResolvedPlace[], { net, o }: Context): End {
@@ -338,88 +392,51 @@ export class PlannerService {
     return { ref, stops, others };
   }
 
-  /** Every destination's answer, from shared searches. */
-  private route(c: Context, from: End, dests: End[]): Outcome[] {
-    const { o, net, t0 } = c;
-    const window = { from: t0, until: t0 + c.horizon, maxRides: o.maxTransfers + 1, limit: o.limit };
-    const isPlace = (end: End) => end.ref.type === "place";
-    const closer = (ends: End[]) => ({
-      toleranceSeconds: o.closerStopToleranceSeconds,
-      minSavedM: o.closerStopMinSavedM,
-      origin: isPlace(from),
-      dests: ends.map(isPlace),
-    });
-    const found = search(net, from.stops, dests.map((d) => d.stops), window, o, closer(dests));
-    const walks = dests.map((d) => walkOption(from.ref, d.ref, c));
-    /** A ride that takes as long as walking is pointless: leave at the same time on foot and be there sooner. */
-    const useful = (k: number) => (x: Option) => !walks[k] || x.arrive - x.leave < walks[k]!.seconds;
+  /** Each destination's options, from shared searches. */
+  private search(c: Context, from: End, dests: End[]): Option[][] {
+    const window = { from: c.t0, until: c.t0 + HORIZON_S, maxRides: c.o.maxTransfers + 1, limit: c.o.limit };
+    return search(c.net, from.stops, dests.map((d) => d.stops), window, c.o, closer(c.o, from, dests));
+  }
 
-    // Destinations no train reaches in time: when is the first one after that?
-    const served = (k: number) => from.stops.size > 0 && dests[k]!.stops.size > 0;
-    const late = dests.map((_, k) => k).filter((k) => served(k) && !found[k]!.length);
-    const nextFound = late.length
-      ? search(
-          net,
-          from.stops,
-          late.map((k) => dests[k]!.stops),
-          { ...window, from: window.until + 1, until: t0 + NEXT_SEARCH_S, limit: 1 },
-          o,
-          closer(late.map((k) => dests[k]!)),
-        )
-      : [];
-
-    return dests.map((to, k) => {
-      const rides = found[k]!.filter(useful(k)).map((x) => ({ leave: x.leave, it: format(net, x, from.ref, to.ref) }));
-      const walk = walks[k];
-      const all = walk ? [{ leave: t0, it: walk.it }, ...rides] : rides;
-      const outcome: Outcome = { itineraries: all.sort((a, b) => a.leave - b.leave || a.it.arrive.localeCompare(b.it.arrive)).slice(0, o.limit).map((x) => x.it) };
-      if (rides.length) return outcome;
-      // An answer with no train says so with the day's notices, which may be why.
-      const why = noticesFor(dates(c)).map((n) => ` ${n.text}`).join("");
-      // No train in the answer, but not for lack of trains at this hour: walking is all there is to say.
-      if (!served(k) || found[k]!.length) return { ...outcome, note: `Walking all the way is the best option: no metro journey helps.${why}` };
-      const first = nextFound[late.indexOf(k)]?.filter(useful(k))[0];
-      // Close ends that no train ever helps between: walking is the answer, with nothing to add.
-      if (walk && !first) return outcome;
-      if (first) outcome.nextJourney = format(net, first, from.ref, to.ref);
-      outcome.note = note(c, walk !== null, first) + why;
-      return outcome;
-    });
+  /** The itineraries shown: the options, and walking all the way when that is possible. */
+  private rank(c: Context, from: End, to: End, options: Option[]) {
+    const walk = walkOption(from.ref, to.ref, c);
+    // A ride that takes as long as walking is pointless: leave at the same time on foot and be there sooner.
+    const all: { at: number; arrive: number; it: Itinerary; option?: Option }[] = options
+      .filter((x) => !walk || x.arrive - x.leave < walk.seconds)
+      .map((x) => ({ at: x.leave, arrive: x.arrive, it: format(c, x, from.ref, to.ref), option: x }));
+    if (walk) all.push({ at: c.t0, arrive: c.t0 + walk.seconds, it: walk.it });
+    return all.sort((a, b) => a.at - b.at || a.arrive - b.arrive || a.it.buses - b.it.buses).slice(0, c.o.limit);
   }
 }
 
-/** The service dates a question is about: its own, and in the small hours the evening before. */
-const dates = (c: Context) => (c.t0 * 1000 < lisbonToEpoch(c.date, DAY_START) ? [addDays(c.date, -1), c.date] : [c.date]);
+const closer = (o: PlannerOptions, from: End, dests: End[]): CloserRule & { origin: boolean; dests: boolean[] } => ({
+  toleranceSeconds: o.closerStopToleranceSeconds,
+  minSavedM: o.closerStopMinSavedM,
+  origin: from.ref.type === "place",
+  dests: dests.map((d) => d.ref.type === "place"),
+});
 
-function header(c: Context, outcomes: Outcome[]) {
-  const ridden = outcomes
-    .flatMap((o) => [...o.itineraries, ...(o.nextJourney ? [o.nextJourney] : [])])
-    .flatMap((it) => it.legs.flatMap((l) => (l.mode === "metro" ? [l.serviceDate] : [])));
-  return {
-    date: c.date,
-    after: epochToLisbonIso(c.t0 * 1000),
-    ...c.origin,
-    ...noticeField([...dates(c), ...ridden]),
-    assumptions: c.o,
-  };
+/** The notices of the service dates the answer is about: the query's, in the small hours the evening before, and those ridden. */
+function header(c: Context, itineraries: Itinerary[]) {
+  const ridden = itineraries.flatMap((it) => it.legs.flatMap((l) => (l.mode === "bus" ? [l.serviceDate] : [])));
+  const evening = c.t0 * 1000 < lisbonToEpoch(c.date, "04:00") ? [addDays(c.date, -1)] : [];
+  return { ...c.basis, ...noticeField([c.date, ...evening, ...ridden]) };
 }
 
-function note(c: Context, walkable: boolean, first: Option | undefined): string {
-  const none = `No metro journey with at most ${c.o.maxTransfers} change(s) leaves within ${c.horizon / 3600} h of ${epochToLisbonTime(c.t0 * 1000)}`;
-  const walk = walkable ? " Walking all the way is possible." : "";
-  if (first) {
-    const at = epochToLisbonIso(first.leave * 1000);
-    return `${none}: there is no train at this time. The first journey after that leaves on ${at.slice(0, 10)} at ${at.slice(11, 16)} (nextJourney).${walk}`;
-  }
-  const unsearched = c.nextCovered ? "" : ` No timetable for ${addDays(c.date, 1)} is available, so the next morning could not be searched.`;
-  return `${none}.${unsearched} If it is not late at night, try more changes (maxTransfers) or a longer walk (maxWalk).${walk}`;
-}
+const noJourneyNote = (o: PlannerOptions) =>
+  `No journey with at most ${o.maxTransfers} change(s) leaves within ${HORIZON_S / 3600} h. Try another time or date, more changes (maxTransfers), or a longer walk (maxWalk).`;
 
-const sameStop = (a: End, b: End) => a.ref.type === "stop" && a.ref.id === b.ref.id;
+/** Both ends are stops and one's poles are all among the other's. */
+function sameStop(a: End, b: End): boolean {
+  if (a.ref.type !== "stop" || b.ref.type !== "stop") return false;
+  const [x, y] = [a, b].map((e) => e.ref.stopIds ?? [e.ref.stopId!]) as [string[], string[]];
+  return x.every((id) => y.includes(id)) || y.every((id) => x.includes(id));
+}
 
 function noStops(end: End, o: PlannerOptions): AppError | undefined {
   if (end.stops.size) return undefined;
-  return notFound("NO_STOPS_NEARBY", `No stop with trains on this day is within ${o.maxWalkM} m.`, { place: end.ref });
+  return notFound("NO_STOPS_NEARBY", `No STCP stop with service on this day is within ${o.maxWalkM} m.`, { place: end.ref });
 }
 
 /** Walking all the way, when the two ends are within maxWalkM (straight line). */
@@ -432,7 +449,7 @@ function walkOption(from: PlaceRef, to: PlaceRef, { o, t0 }: Context): { seconds
     it: {
       ...times(t0, t0 + seconds),
       durationMinutes: Math.ceil(seconds / 60),
-      rides: 0,
+      buses: 0,
       transfers: 0,
       walkM: walkMetres(d, o),
       legs: [{ mode: "walk", from, to, distanceM: walkMetres(d, o), minutes: Math.ceil(seconds / 60) }],
@@ -447,9 +464,10 @@ const times = (leave: number, arrive: number) => ({
   arrive: epochToLisbonIso(arrive * 1000),
 });
 
-function format(net: Network, x: Option, from: PlaceRef, to: PlaceRef): Itinerary {
+function format(c: Context, x: Option, from: PlaceRef, to: PlaceRef): Itinerary {
+  const { net } = c;
   const j = x.journey;
-  const ref = (i: number): StopRef => ({ id: net.stops[i]!.id, stopId: net.stops[i]!.id, name: net.stops[i]!.name });
+  const ref = (i: number): StopRef => ({ stopId: net.stops[i]!.id, name: net.stops[i]!.name });
   const legs: Leg[] = [];
   const walk = (a: PlaceRef | StopRef, b: PlaceRef | StopRef, metres: number, seconds: number) =>
     legs.push({ mode: "walk", from: a, to: b, distanceM: metres, minutes: Math.ceil(seconds / 60) });
@@ -464,11 +482,19 @@ function format(net: Network, x: Option, from: PlaceRef, to: PlaceRef): Itinerar
       const w = net.footpaths[previous]!.find((f) => f.to === board)!;
       walk(ref(previous), ref(board), w.metres, w.seconds);
     }
-    const dep = trip.dep[r.boardPos]! * 1000;
-    const arr = trip.arr[r.alightPos]! * 1000;
+    const planned = trip.live?.planned ?? trip;
+    const dep = depAt(planned, r.boardPos) * 1000;
+    const arr = arrAt(planned, r.alightPos) * 1000;
+    const from_ = trip.live?.from ?? Infinity;
+    const estDep = r.boardPos >= from_ ? depAt(trip, r.boardPos) * 1000 : null;
+    const estArr = r.alightPos >= from_ ? arrAt(trip, r.alightPos) * 1000 : null;
+    const live = estDep !== null || estArr !== null;
+    const clock = (ms: number | null) => (ms === null ? null : epochToLisbonTime(ms));
+    const delay = (est: number | null, sched: number) => (est === null ? null : Math.round((est - sched) / 60_000));
     legs.push({
-      mode: "metro",
+      mode: "bus",
       line: trip.line,
+      lineName: lineNameOf(c.current, trip.line),
       headsign: trip.headsign,
       tripId: trip.id,
       serviceDate: trip.serviceDate,
@@ -479,8 +505,16 @@ function format(net: Network, x: Option, from: PlaceRef, to: PlaceRef): Itinerar
       arrivalTime: epochToLisbonTime(arr),
       arrival: epochToLisbonIso(arr),
       stops: r.alightPos - r.boardPos,
-      realtime: false,
-      ...(r.alightPos >= trip.uncertainFrom ? { uncertain: true as const } : {}),
+      realtime: live
+        ? {
+            estimatedDepartureTime: clock(estDep),
+            departureDelayMinutes: delay(estDep, dep),
+            estimatedArrivalTime: clock(estArr),
+            arrivalDelayMinutes: delay(estArr, arr),
+          }
+        : null,
+      ...(live ? { estimateSource: "position" as const } : {}),
+      ...(!live && (c.matches === false || r.alightPos >= trip.uncertainFrom) ? { uncertain: true as const } : {}),
     });
     previous = alight;
   }
@@ -488,7 +522,7 @@ function format(net: Network, x: Option, from: PlaceRef, to: PlaceRef): Itinerar
   return {
     ...times(x.leave, x.arrive),
     durationMinutes: Math.round((x.arrive - x.leave) / 60),
-    rides: x.rides,
+    buses: x.rides,
     transfers: x.rides - 1,
     walkM: x.walkM,
     legs,

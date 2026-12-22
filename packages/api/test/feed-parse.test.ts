@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { csvRecords } from "../src/services/feed/csv.js";
-import { parseFeed } from "../src/services/feed/index.js";
+import { parseFeed, parseFeedAsync } from "../src/services/feed/index.js";
 import { parseGtfsTime } from "../src/services/feed/parse.js";
 import { zipContentDate } from "../src/services/feed/zip.js";
 import { feedFiles, feedZip, zipFiles } from "./helpers.js";
@@ -55,12 +55,46 @@ describe("parseFeed", () => {
     expect(t.trip("AU1")!.stopIds).toBe(t.pattern("A:0:1")!.stopIds);
   });
 
-  it("reads fares (all of them for a pair), transfers and shapes", () => {
+  it("reads fares (all of them for a pair) and transfers, and leaves shapes alone", () => {
     expect(t.fares("Z1", "Z2").map((f) => f.id)).toEqual(["Z2", "Z3"]);
     expect(t.fares("Z2", "Z1")).toEqual([{ id: "Z2", price: 1.4, currency: "EUR" }]);
     expect(t.fares("Z2", "Z2")).toEqual([]);
     expect(t.transfers).toEqual([{ fromStopId: "S2", toStopId: "S2", type: 0, minSeconds: null }]);
-    expect(t.shapes.get("sh")).toEqual([[41.1, -8.6], [41.12, -8.62]]);
+    expect(t.trip("AU1")!.shapeId).toBe("sh");
+    expect(t.columns["shapes.txt"]).toBeUndefined();
+  });
+
+  it("finds spots, tokens, sequences and distances, ids in any case", () => {
+    const f = parse({
+      "stops.txt": "stop_id,stop_name,stop_lat,stop_lon\nS1,Um,41.1,-8.6\nS2,Dois,41.10001,-8.6\nS3,Três,41.2,-8.6\n",
+      "trips.txt": "route_id,service_id,trip_id\nA,AU,7_0_1|1\nA,AU,7_0_1|2\n",
+      "stop_times.txt":
+        "shape_dist_traveled,trip_id,arrival_time,departure_time,stop_id,stop_sequence\n" +
+        "0.0,7_0_1|1,6:00:00,6:00:00,S1,3\n0.0,7_0_1|2,7:00:00,7:00:00,S1,3\n500.5,7_0_1|1,6:05:00,6:05:00,S3,9\n,7_0_1|2,7:05:00,7:05:00,S3,9\n",
+    });
+    expect(f.stop("s1")!.id).toBe("S1");
+    expect(f.sameSpot("s1")).toEqual(["S2"]);
+    expect(f.sameSpot("S3")).toEqual([]);
+    expect(f.tripsByToken("7_0_1").map((x) => x.id)).toEqual(["7_0_1|1", "7_0_1|2"]);
+    expect(f.tripsByToken("7_0")).toEqual([]);
+    expect(f.patterns[0]).toMatchObject({ sequences: [3, 9], distances: [0, 500.5] });
+    expect(f.callsAt("s3")).toHaveLength(2);
+  });
+
+  it("parses the same off the event loop, in pieces, with quoted newlines across them", async () => {
+    const rows = Array.from({ length: 20_000 }, (_, i) => `t${i},6:00:00,6:00:00,S1,1,"a\nb"\nt${i},6:01:00,6:01:00,S2,2,x`);
+    const files = feedFiles({
+      files: {
+        "trips.txt": `route_id,service_id,trip_id\n${rows.map((_, i) => `A,AU,t${i}`).join("\n")}\n`,
+        "stop_times.txt": `trip_id,arrival_time,departure_time,stop_id,stop_sequence,stop_headsign\n${rows.join("\n")}\n`,
+      },
+    });
+    const zip = zipFiles(files);
+    const [a, b] = [parseFeed(zip), await parseFeedAsync(zip)];
+    expect([a.trips.length, b.trips.length]).toEqual([20_000, 20_000]);
+    expect(b.trips.every((x) => x.stopIds.join() === "S1,S2")).toBe(true);
+    await expect(parseFeedAsync(zip, 100)).rejects.toThrow(/too large/);
+    await expect(parseFeedAsync(zipFiles(feedFiles({ files: { "routes.txt": 'route_id,route_short_name\n"A' } })))).rejects.toThrow(/not well-formed/);
   });
 
   it("works without the optional files and columns", () => {
@@ -74,8 +108,7 @@ describe("parseFeed", () => {
       "stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nAU1,6:00:00,,S1,1\nAU1,,6:05:00,S3,2\n",
     });
     expect(bare.trips).toHaveLength(1);
-    expect(bare.warnings).toContain("the feed has no fare tables");
-    expect(bare.shapes.size).toBe(0);
+    expect(bare.warnings).toEqual([]);
   });
 
   it("works from calendar_dates.txt alone", () => {

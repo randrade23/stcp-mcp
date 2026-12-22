@@ -2,10 +2,10 @@ import { AppError, UpstreamError } from "../../lib/errors.js";
 import { logFeedError } from "../../lib/log.js";
 import { cmp } from "../../lib/text.js";
 import { addDays, lisbonNow } from "../../lib/time.js";
-import { CKAN_PACKAGE, DEFAULT_CKAN_URL, DEFAULT_PAGE_URL, findGtfsLink, portalZips } from "./discovery.js";
+import { CKAN_PACKAGE, DEFAULT_CKAN_URL, portalZips } from "./discovery.js";
 import { digestOf, FeedDisk, type SavedFeed } from "./disk.js";
 import { safeGet } from "./http.js";
-import { parseFeed } from "./parse.js";
+import { parseFeedAsync } from "./parse.js";
 import type { Timetable } from "./timetable.js";
 import type { FeedMeta, FeedSource, IsoDate } from "./types.js";
 import { MAX_ZIP_BYTES, zipContentDate } from "./zip.js";
@@ -16,16 +16,14 @@ export const BACKOFF_MS = 5 * 60 * 1000;
 export const MAX_BACKOFF_MS = 60 * 60 * 1000;
 /** Portal files tried, newest first, while looking for one that covers today. */
 const PORTAL_TRIES = 3;
-/** Feeds no source serves any more that are still kept for the dates only they cover. */
-const MAX_RETIRED = 2;
+/** Feeds no source serves any more that are still kept for the dates only they cover. Each is a lot of memory. */
+const MAX_RETIRED = 1;
 
-const SOURCE_RANK: Record<FeedSource, number> = { operator: 2, extra: 1, portal: 0 };
+const SOURCE_RANK: Record<FeedSource, number> = { extra: 1, portal: 0 };
 
 export interface FeedStoreOptions {
   fetchImpl?: typeof fetch;
   now?: () => number;
-  /** The operator page that links the GTFS zip (env STCP_PAGE_URL). */
-  pageUrl?: string;
   /** The open-data portal's base URL (env STCP_CKAN_URL). */
   ckanUrl?: string;
   /** Extra GTFS zips to consider (env STCP_EXTRA_FEED_URLS, comma-separated, https). */
@@ -36,7 +34,6 @@ export interface FeedStoreOptions {
 
 export function feedOptionsFromEnv(env: NodeJS.ProcessEnv = process.env): FeedStoreOptions {
   return {
-    pageUrl: env.STCP_PAGE_URL || undefined,
     ckanUrl: env.STCP_CKAN_URL || undefined,
     extraUrls: (env.STCP_EXTRA_FEED_URLS ?? "").split(",").map((s) => s.trim()).filter(Boolean),
     dataDir: env.STCP_DATA_DIR || undefined,
@@ -85,48 +82,59 @@ const newSource = (): Source => ({ checkedAt: null, failedAt: 0, failures: 0, cu
 /**
  * Holds the timetables and picks one per service date.
  *
- * Choice: among the feeds whose validity range contains the date, the newest, where newest means the later (in
- * order) newest file timestamp inside the zip, validFrom, validUntil, source (operator > extra > portal) and content
- * hash. A file a source has replaced loses to that source's current file on any date the current one covers, so a
- * rollback is honoured; it is kept only for dates nothing newer covers (e.g. today, when the new file starts later).
+ * Sources: the open-data portal, plus any extra zips configured. Choice: among the feeds whose validity range contains
+ * the date, the newest, where newest means the later (in order) newest file timestamp inside the zip, validFrom,
+ * validUntil, source (extra > portal) and content hash. A file a source has replaced loses to that source's current file
+ * on any date the current one covers, so a rollback is honoured; it is kept only for dates nothing newer covers (e.g.
+ * today, when the new file starts later).
  *
- * The operator (and any extra URL) is read at most every 6 h, with conditional requests. The portal is read only when
- * no other loaded feed covers the date asked for. Nothing is fetched until the first call.
+ * Each source is read at most every 6 h, with conditional requests. Nothing is fetched until the first call.
  *
  * A call that a loaded feed can answer never waits: any refresh that is due runs in the background and takes effect
  * for later calls. Only a date nothing loaded answers (cold start, date not covered) waits for it.
  *
- * With `dataDir`, the held zips are also kept on disk and loaded again at construction (see disk.ts): the store then
- * answers at once after a restart, and the first call starts the usual refresh.
+ * With `dataDir`, the held zips are also kept on disk and loaded again at construction (see disk.ts): calls wait for
+ * that, not for the portal, and the first one starts the usual refresh.
  */
 export class FeedStore {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
-  private readonly pageUrl: string;
   private readonly ckanUrl: string;
   private readonly extraUrls: string[];
   private entries: Entry[] = [];
-  private readonly sources: Record<FeedSource, Source> = { operator: newSource(), extra: newSource(), portal: newSource() };
+  private readonly sources: Record<FeedSource, Source> = { portal: newSource(), extra: newSource() };
   /** Parsing is one at a time, so memory peaks at one feed being built beside those held. */
   private parsing: Promise<unknown> = Promise.resolve();
   private readonly disk?: FeedDisk;
+  /** Set while the saved copy is being loaded. */
+  private restoring?: Promise<void>;
 
   constructor(o: FeedStoreOptions = {}) {
     this.fetchImpl = o.fetchImpl ?? ((input, init) => fetch(input, init));
     this.now = o.now ?? Date.now;
-    this.pageUrl = o.pageUrl ?? DEFAULT_PAGE_URL;
     this.ckanUrl = (o.ckanUrl ?? DEFAULT_CKAN_URL).replace(/\/+$/, "");
     this.extraUrls = o.extraUrls ?? [];
     if (o.dataDir) {
       this.disk = new FeedDisk(o.dataDir);
-      this.restore(this.disk);
+      this.restoring = this.restore(this.disk)
+        .catch((e: unknown) => logFeedError("disk", e))
+        .finally(() => (this.restoring = undefined));
     }
+  }
+
+  /** Resolves when the saved copy has been loaded: before that `peek` and `loaded` do not have it. */
+  async ready(): Promise<void> {
+    await this.restoring;
+  }
+
+  private names(): FeedSource[] {
+    return ["portal", ...(this.extraUrls.length ? (["extra"] as const) : [])];
   }
 
   /**
    * The timetable for one service date.
-   * Never returns an empty day. When nothing answers it throws AppError 422 TIMETABLE_NOT_PUBLISHED if the operator
-   * was read and no source that could cover the date failed, else AppError 503 TIMETABLE_UNAVAILABLE: we do not know.
+   * Never returns an empty day. When nothing answers it throws AppError 422 TIMETABLE_NOT_PUBLISHED if the portal was
+   * read and no source failed, else AppError 503 TIMETABLE_UNAVAILABLE: we do not know.
    */
   async forDate(date: IsoDate): Promise<FeedForDate> {
     const found = await this.prepare(date);
@@ -160,17 +168,13 @@ export class FeedStore {
   }
 
   /**
-   * Reads the sources that are due (all of them with `portal`), without throwing. `server.ts` calls it on a timer
-   * so that a feed is already held when the operator replaces it with one that starts later.
+   * Reads the sources that are due, without throwing. `server.ts` calls it on a timer so that a feed is already held
+   * when the portal replaces it with one that starts later.
    */
-  async refresh(opts: { portal?: boolean } = {}): Promise<SourceStatus[]> {
-    const names: FeedSource[] = ["operator", ...(this.extraUrls.length ? (["extra"] as const) : [])];
+  async refresh(): Promise<SourceStatus[]> {
+    await this.restoring;
+    const names = this.names();
     await Promise.all(names.map((n) => this.refreshIfDue(n)));
-    const today = lisbonNow(this.now()).date;
-    if (opts.portal || !this.pick(today)) {
-      await this.refreshIfDue("portal");
-      names.push("portal");
-    }
     return names.map((source) => {
       const e = this.sources[source].error;
       return { source, ok: !e, ...(e ? { error: e.message } : {}) };
@@ -179,9 +183,10 @@ export class FeedStore {
 
   /** What answers for `date`: at once if something loaded does, else after the refreshes that are due. */
   private async prepare(date: IsoDate): Promise<FeedForDate | null> {
+    await this.restoring;
     // Taken before refreshing, so that a refresh finishing (and pruning) cannot take it away from this call.
     const held = this.peek(date);
-    const refresh = this.refreshFor(date);
+    const refresh = Promise.all(this.names().map((n) => this.refreshIfDue(n)));
     if (held) {
       // `load` failures are recorded and logged per source; this is for anything else.
       refresh.catch((err: unknown) => logFeedError("refresh", err));
@@ -191,23 +196,11 @@ export class FeedStore {
     return this.peek(date);
   }
 
-  private async refreshFor(date: IsoDate): Promise<void> {
-    await Promise.all([this.refreshIfDue("operator"), this.extraUrls.length ? this.refreshIfDue("extra") : undefined]);
-    // The portal only fills gaps: once it has answered for a date it stays a candidate.
-    if (!this.entries.some((e) => e.source !== "portal" && e.timetable.covers(date))) await this.refreshIfDue("portal");
-  }
-
-  /**
-   * Why nothing answers for `date`. "Not published" is a claim about the operator, so it is made only when the
-   * operator was read and nothing that could hold this date failed. The portal lags the operator: its failure only
-   * matters for dates before the operator's current file starts.
-   */
+  /** Why nothing answers for `date`. "Not published" is a claim about the portal, made only when it was read. */
   private unavailable(date: IsoDate): AppError {
-    const errors = (Object.keys(this.sources) as FeedSource[]).filter((n) => this.sources[n].error);
-    const operator = this.sources.operator;
-    const read = operator.checkedAt !== null && !operator.error;
-    const starts = this.entries.filter((e) => e.source === "operator" && this.isCurrent(e)).map((e) => e.timetable.validFrom).sort()[0];
-    const unknown = !read || errors.some((n) => n !== "portal" || starts === undefined || date < starts);
+    const errors = this.names().filter((n) => this.sources[n].error);
+    const portal = this.sources.portal;
+    const unknown = portal.checkedAt === null || errors.length > 0;
 
     const feeds = this.loaded().map(({ feed }) => ({ source: feed.source, validFrom: feed.validFrom, validUntil: feed.validUntil }));
     const details = {
@@ -281,36 +274,27 @@ export class FeedStore {
   }
 
   private async load(name: FeedSource): Promise<void> {
-    if (name === "operator") {
-      const domains = ["metrodoporto.pt", new URL(this.pageUrl).hostname];
-      const page = await safeGet(this.pageUrl, { fetchImpl: this.fetchImpl, domains, maxBytes: 2 * 1024 * 1024, timeoutMs: 20_000 });
-      if (page.notModified) throw new UpstreamError("The operator's page could not be read.");
-      const link = findGtfsLink(Buffer.from(page.body).toString(), this.pageUrl, domains);
-      this.sources.operator.current = [(await this.download(name, link, domains)).digest];
-    } else if (name === "extra") {
-      // Each URL on its own, so one that fails does not hide the others.
-      const current: string[] = [];
-      let failure: unknown;
-      for (const url of this.extraUrls) {
-        try {
-          if (!URL.canParse(url)) throw new UpstreamError("An extra feed URL is not valid.");
-          current.push((await this.download(name, url, [new URL(url).hostname])).digest);
-        } catch (e) {
-          failure = e;
-          const prev = this.sources.extra.seen.get(url);
-          if (prev) current.push(prev.digest);
-        }
+    if (name === "portal") return this.loadPortal();
+    // Each URL on its own, so one that fails does not hide the others.
+    const current: string[] = [];
+    let failure: unknown;
+    for (const url of this.extraUrls) {
+      try {
+        if (!URL.canParse(url)) throw new UpstreamError("An extra feed URL is not valid.");
+        current.push((await this.download(name, url, [new URL(url).hostname])).digest);
+      } catch (e) {
+        failure = e;
+        const prev = this.sources.extra.seen.get(url);
+        if (prev) current.push(prev.digest);
       }
-      this.sources.extra.current = current;
-      if (failure) throw failure;
-    } else {
-      await this.loadPortal();
     }
+    this.sources.extra.current = current;
+    if (failure) throw failure;
   }
 
   private async loadPortal(): Promise<void> {
     const domains = ["cm-porto.pt", new URL(this.ckanUrl).hostname];
-    const list = await safeGet(`${this.ckanUrl}/api/3/action/package_search?fq=name:${CKAN_PACKAGE}`, {
+    const list = await safeGet(`${this.ckanUrl}/api/3/action/package_show?id=${CKAN_PACKAGE}`, {
       fetchImpl: this.fetchImpl,
       domains,
       maxBytes: 5 * 1024 * 1024,
@@ -326,6 +310,8 @@ export class FeedStore {
     const today = lisbonNow(this.now()).date;
     const current: string[] = [];
     let failure: unknown;
+    let answersToday = false;
+    // A newest file that is broken falls back to the next; one that starts later is joined by the one before.
     for (const url of portalZips(json, domains).slice(0, PORTAL_TRIES)) {
       let e: Entry;
       try {
@@ -335,11 +321,14 @@ export class FeedStore {
         continue;
       }
       current.push(e.digest);
+      answersToday = e.timetable.covers(today);
       // Covering today is what we want; a file that already ended means the older ones are older still.
-      if (e.timetable.covers(today) || e.timetable.validUntil < today) break;
+      if (answersToday || e.timetable.validUntil < today) break;
     }
     if (!current.length) throw failure;
     this.sources.portal.current = current;
+    // Keep what did load, but do not pass for read: today may well be in the file that failed.
+    if (failure && !answersToday) throw failure;
   }
 
   /** Conditional download; parses only content not already held. */
@@ -359,8 +348,8 @@ export class FeedStore {
       throw new UpstreamError("A data source answered 304 to an unconditional request.");
     }
     const digest = digestOf(res.body);
-    const entry = await this.serially(() => {
-      const e = this.hold(source, digest, res.body, res.lastModified);
+    const entry = await this.serially(async () => {
+      const e = await this.hold(source, digest, res.body, res.lastModified);
       // Only what parsed, so the copy on disk is always a good one.
       this.disk?.put(digest, res.body);
       return e;
@@ -371,12 +360,12 @@ export class FeedStore {
   }
 
   /** Parses (or shares) the bytes and keeps them as this source's entry. */
-  private hold(source: FeedSource, digest: string, bytes: Uint8Array, lastModified: string | null): Entry {
+  private async hold(source: FeedSource, digest: string, bytes: Uint8Array, lastModified: string | null): Promise<Entry> {
     const own = this.entries.find((e) => e.digest === digest && e.source === source);
     if (own) return own;
     // Another source serves the same bytes: share its parsed copy.
     const same = this.entries.find((e) => e.digest === digest);
-    const e: Entry = { digest, source, timetable: same?.timetable ?? parseFeed(bytes), lastModified, contentDate: zipContentDate(bytes) };
+    const e: Entry = { digest, source, timetable: same?.timetable ?? (await parseFeedAsync(bytes)), lastModified, contentDate: zipContentDate(bytes) };
     this.entries.push(e);
     return e;
   }
@@ -385,14 +374,14 @@ export class FeedStore {
    * Loads the saved feeds as they were held, validated like a download. No source counts as read: each is still due,
    * and a newer download ranks against these by the same rules as against anything else held.
    */
-  private restore(disk: FeedDisk): void {
+  private async restore(disk: FeedDisk): Promise<void> {
     for (const saved of disk.list()) {
       // An extra URL since removed from the configuration takes its feed with it.
       if (saved.source === "extra" && !(saved.url && this.extraUrls.includes(saved.url))) continue;
       const bytes = disk.read(saved.digest);
       if (!bytes) continue;
       try {
-        this.hold(saved.source, saved.digest, bytes, saved.lastModified);
+        await this.serially(() => this.hold(saved.source, saved.digest, bytes, saved.lastModified));
       } catch (e) {
         logFeedError("disk", e);
         continue;
@@ -403,12 +392,12 @@ export class FeedStore {
     }
   }
 
-  /** Saves what is held: the operator's current file, and any other still covering today or later. */
+  /** Saves what is held: the portal's current files, and any other still covering today or later. */
   private persist(): void {
     if (!this.disk || Object.values(this.sources).filter((s) => s.inflight).length > 1) return;
     const today = lisbonNow(this.now()).date;
     const feeds: SavedFeed[] = this.entries
-      .filter((e) => (e.source === "operator" && this.isCurrent(e)) || e.timetable.validUntil >= today)
+      .filter((e) => (e.source === "portal" && this.isCurrent(e)) || e.timetable.validUntil >= today)
       .map((e) => {
         const seen = [...this.sources[e.source].seen].reverse().find(([, v]) => v.digest === e.digest);
         return {
@@ -427,7 +416,7 @@ export class FeedStore {
     }
   }
 
-  private serially<T>(fn: () => T): Promise<T> {
+  private serially<T>(fn: () => Promise<T>): Promise<T> {
     const next = this.parsing.then(fn);
     this.parsing = next.catch(() => {});
     return next;

@@ -81,7 +81,7 @@ describe("a context after the name", () => {
 
 describe("a stop's name with a context", () => {
   it("is the stop for the region, without the geocoder", () => {
-    const list = [{ id: "1", name: "Trindade", lat: 41.152, lon: -8.609, zone: null }];
+    const list = [{ id: "1", name: "TRINDADE", lat: 41.152, lon: -8.609, zone: null }];
     for (const text of ["Trindade, Porto", "Trindade, Porto, Portugal", "Trindade Porto"]) expect(stopNamed(text, list)?.id, text).toBe("1");
     for (const text of ["Trindade, Gaia", "Trindade do Porto", "Trindade, Braga"]) expect(stopNamed(text, list), text).toBeNull();
   });
@@ -94,7 +94,20 @@ describe("a stop's name with a context", () => {
   });
 });
 
-describe("a town outside the metro's surroundings", () => {
+describe("one name in two places", () => {
+  it("is the one the context names, when answers beside it lie there", async () => {
+    const p = await places(hit("Café", 41.188, -8.69, MATOSINHOS));
+    expect((await p.locate("Igreja, Matosinhos"))!.place).toMatchObject({ source: "stop", stopId: "IGR1" });
+  });
+
+  it("is never guessed without a context", async () => {
+    const p = await places();
+    expect(await p.locate("Igreja")).toBeNull();
+    expect(p.sent()).toEqual(["Igreja"]);
+  });
+});
+
+describe("a town outside STCP's area", () => {
   const town = hit("Espinho", 41.008, -8.639, ["Espinho", "Espinho", "Aveiro"], "place_6");
   it("is not found, whatever similar thing lies inside them", async () => {
     const similar = hit("Espinho Cópia", 41.15, -8.61, PORTO);

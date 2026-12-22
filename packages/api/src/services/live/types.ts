@@ -30,6 +30,8 @@ export interface VehicleFix {
   /** When the bus reported it, never when we read it. */
   readonly fixAt: number;
   readonly source: LiveSource;
+  /** Since when the bus has reported the same trip, stop and place; absent when not tracked. */
+  readonly stillSince?: number;
 }
 
 export interface LiveStatus {
@@ -39,6 +41,8 @@ export interface LiveStatus {
   readonly source: LiveSource | null;
   readonly newestFixAt: number | null;
   readonly vehicles: number;
+  /** The fleet picture may be incomplete: a bus that is not in it proves nothing. */
+  readonly partial?: boolean;
   /** Our own message, safe to show. */
   readonly error?: string;
 }

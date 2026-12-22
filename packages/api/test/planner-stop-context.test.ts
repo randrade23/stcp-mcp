@@ -33,14 +33,14 @@ describe("a stop named with its municipality", () => {
       const byName = await get()(`/plan?from=${from === "SO" ? named : from}&to=${to === "SO" ? named : to}${q}`);
       expect(byName.status).toBe(200);
       expect(byName.body).toEqual(byId.body);
-      expect(byName.body[from === "SO" ? "from" : "to"]).toMatchObject({ type: "stop", id: "SO" });
+      expect(byName.body[from === "SO" ? "from" : "to"]).toMatchObject({ type: "stop", stopId: "SO" });
       expect(byName.body.itineraries.length).toBeGreaterThan(0);
     }
   });
 
   it("is the same stop as its id", async () => {
     for (const [from, to] of [[named, "SO"], ["SO", named]] as const) {
-      expect((await get()(`/plan?from=${from}&to=${to}${q}`)).body.error.code).toBe("SAME_STOP");
+      expect((await get()(`/plan?from=${from}&to=${to}${q}`)).body.error.code).toBe("SAME_ORIGIN_AND_DESTINATION");
     }
   });
 
@@ -49,7 +49,7 @@ describe("a stop named with its municipality", () => {
     expect(out[0].destination).toEqual(out[1].destination);
     expect(out[0].itineraries).toEqual(out[1].itineraries);
     const back = (await get()(`/plan-many?from=${named}&to=SO&to=SB${q}`)).body;
-    expect(back.from).toMatchObject({ type: "stop", id: "SO" });
-    expect(back.results.map((r: Json) => r.error?.code ?? r.destination.id)).toEqual(["SAME_STOP", "SB"]);
+    expect(back.from).toMatchObject({ type: "stop", stopId: "SO" });
+    expect(back.results.map((r: Json) => r.error?.code ?? r.destination.stopId)).toEqual(["SAME_ORIGIN_AND_DESTINATION", "SB"]);
   });
 });

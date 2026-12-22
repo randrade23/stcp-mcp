@@ -1,6 +1,6 @@
 /**
- * Place names to coordinates. A stop's own name is answered from the stop list (`stopNamed`); everything else
- * goes to the TML hub's geocoder, whose answers are re-ranked (`placeFit`, grown from unir-mcp's). A trailing
+ * Place names to coordinates. A stop's own name is answered from the stop list (`stopsNamed`: the poles that share
+ * it, as one position); everything else goes to the TML hub's geocoder, whose answers are re-ranked (`placeFit`, grown from unir-mcp's). A trailing
  * ", Porto" or ", Gaia" is context: it says where the place is, and is not part of its name.
  *
  * Privacy: the geocoder gets the place text and constants derived from the stop list, nothing else, and the text is
@@ -10,13 +10,15 @@
 import { restoreAccents } from "../lib/accents.js";
 import { badRequest, UpstreamError } from "../lib/errors.js";
 import { haversineMeters } from "../lib/geo.js";
-import { normalize } from "../lib/text.js";
+import { cmp, expand, normalize } from "../lib/text.js";
 import type { FeedStore, Stop } from "./feed/index.js";
 import { safeGet } from "./feed/http.js";
 
 export const DEFAULT_GEOCODER_URL = "https://go.tmlmobilidade.pt/hub/api/v1/motis/geocode";
-/** Degrees added around the outermost stops, about 5 km: what counts as the metro's surroundings. */
+/** Degrees added around the outermost stops, about 5 km: what counts as STCP's area. */
 const AREA_MARGIN = 0.05;
+/** Poles of one name this close (chained) are one place: the two sides of a road, the bays of a square. */
+const GROUP_M = 250;
 const CACHE_MS = 10 * 60 * 1000;
 const CACHE_MAX = 200;
 /** A geocoded answer this close to a stop is in the stop's municipality and parish. */
@@ -31,9 +33,12 @@ export interface ResolvedPlace {
   longitude: number;
   /** No answer had every word of the query (in its name or area): the place may be the wrong one. */
   partialMatch?: true;
-  /** "stop": the text named a stop, so this is that stop and nothing was geocoded. Absent otherwise. */
+  /** "stop": the text named a stop, so this is where it is and nothing was geocoded. Absent otherwise. */
   source?: "stop";
+  /** Set when the text named one pole. */
   stopId?: string;
+  /** Every pole of that name there; the position is their middle. */
+  stopIds?: string[];
 }
 
 export interface PlaceResolver {
@@ -97,10 +102,10 @@ function isNumbers(text: string): boolean {
   return /\d/.test(rest) && !/\p{L}/u.test(rest);
 }
 
-/** Context that names the metro's whole region: it helps choose, but restricts nothing. */
+/** Context that names STCP's whole region: it helps choose, but restricts nothing. */
 const REGION = new Set(["porto", "portugal", "grande porto", "area metropolitana porto"]);
-/** The metro's municipalities: after a comma they are context even when no answer lies there. */
-const MUNICIPALITIES = new Set(["matosinhos", "vila nova gaia", "gaia", "maia", "gondomar", "vila conde", "povoa varzim"]);
+/** The municipalities STCP serves or borders: after a comma they are context even when no answer lies there. */
+const MUNICIPALITIES = new Set(["matosinhos", "vila nova gaia", "gaia", "maia", "gondomar", "valongo", "vila conde"]);
 
 /** A part after a comma as context: normalized, without a postcode. */
 const contextOf = (part: string) => normalize(part.replace(/\b\d{4}-\d{3}\b/g, " "));
@@ -122,47 +127,74 @@ function bareRegion(text: string): { name: string; context: string } | null {
   return m && last && last.length > 3 ? { name: m[1]!, context: normalize(m[2]!) } : null;
 }
 
-/** A name such as "NorteShopping I Sete Bicas" is two names for one stop. */
-export const nameParts = (name: string): string[] => name.split(/\s+[I|]\s+/);
+/** A name without the "(METRO)" or "(ESTAÇÃO)" that many stops by a station carry. */
+export const stemName = (name: string): string => name.replace(/\s*\((?:metro|estação)\)\s*$/i, "") || name;
 
 /**
  * Generic words a stop's name may be wrapped in, as `normalize` leaves them (it drops "de", "da" and "do", so
- * "estação de metro X" is "estacao metro x"). One prefix or one suffix is removed, never both.
+ * "paragem de X" is "paragem x"). One prefix or one suffix is removed, never both.
  */
-const GENERIC_PREFIXES = ["estacao metro ", "estacao ", "metro "];
-const GENERIC_SUFFIXES = [" metro stop", " metro", " stop"];
+const GENERIC_PREFIXES = ["paragem ", "estacao metro ", "estacao ", "metro "];
+const GENERIC_SUFFIXES = [" paragem", " estacao", " metro", " stop"];
 
-/**
- * The stop a text names exactly, ignoring case, accents and punctuation: its whole name, or else one half of a
- * double name, possibly inside the generic words above, possibly followed by ", Porto" or the like. Null if no
- * stop, or more than one, has that name: a partial or shared name is never guessed.
- */
-export function stopNamed(text: string, stops: readonly Stop[]): Stop | null {
-  const named = exactlyNamed(text, stops);
-  if (named) return named;
-  // Every stop is in the Porto region, so that context is always right.
-  const parts = commaParts(text);
-  if (parts.length > 1) return parts.slice(1).every((p) => REGION.has(contextOf(p))) ? exactlyNamed(parts[0]!, stops) : null;
-  const bare = bareRegion(text.trim());
-  return bare && exactlyNamed(bare.name, stops);
+/** Stops split into places: chains of poles no more than GROUP_M apart. */
+function clusters(stops: readonly Stop[]): Stop[][] {
+  const out: Stop[][] = [];
+  for (const s of stops) {
+    const near = out.filter((g) => g.some((o) => haversineMeters(o.lat, o.lon, s.lat, s.lon) <= GROUP_M));
+    const merged = [...near.flat(), s];
+    for (const g of near) out.splice(out.indexOf(g), 1);
+    out.push(merged);
+  }
+  return out;
 }
 
-function exactlyNamed(text: string, stops: readonly Stop[]): Stop | null {
+/** Every stop bearing the name a text gives exactly, wherever it is. */
+function exactlyNamed(text: string, stops: readonly Stop[]): Stop[] {
   const q = normalize(text);
   const candidates = [
     q,
     ...GENERIC_PREFIXES.filter((p) => q.startsWith(p)).map((p) => q.slice(p.length)),
     ...GENERIC_SUFFIXES.filter((s) => q.endsWith(s)).map((s) => q.slice(0, -s.length)),
   ];
-  const whole = (s: Stop) => [s.name, nameParts(s.name).join(" ")];
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    for (const names of [whole, (s: Stop) => nameParts(s.name)]) {
-      const named = stops.filter((s) => names(s).some((n) => normalize(n) === candidate));
-      if (named.length) return named.length === 1 ? named[0]! : null;
+  // As written first, then with abbreviations written out on both sides ("Avenida dos Aliados" for "AV.ALIADOS").
+  for (const form of [normalize, expand]) {
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      const wanted = form(candidate);
+      for (const name of [(s: Stop) => s.name, (s: Stop) => stemName(s.name)]) {
+        const named = stops.filter((s) => form(name(s)) === wanted);
+        if (named.length) return named;
+      }
     }
   }
-  return null;
+  return [];
+}
+
+/** One place's poles, else none: a name used in two places is never guessed between. */
+const onePlace = (named: readonly Stop[]) => {
+  const groups = clusters(named);
+  return groups.length === 1 ? groups[0]!.sort((a, b) => cmp(a.id, b.id)) : [];
+};
+
+/**
+ * The poles of the stop a text names exactly, ignoring case, accents and punctuation, possibly inside the generic
+ * words above, possibly followed by ", Porto" or the like. Empty if nothing has the name, or places far apart share it.
+ */
+export function stopsNamed(text: string, stops: readonly Stop[]): Stop[] {
+  const named = exactlyNamed(text, stops);
+  if (named.length) return onePlace(named);
+  // Every stop is in the Porto region, so that context is always right.
+  const parts = commaParts(text);
+  if (parts.length > 1) return parts.slice(1).every((p) => REGION.has(contextOf(p))) ? onePlace(exactlyNamed(parts[0]!, stops)) : [];
+  const bare = bareRegion(text.trim());
+  return bare ? onePlace(exactlyNamed(bare.name, stops)) : [];
+}
+
+/** `stopsNamed` when that is a single pole. */
+export function stopNamed(text: string, stops: readonly Stop[]): Stop | null {
+  const named = stopsNamed(text, stops);
+  return named.length === 1 ? named[0]! : null;
 }
 
 interface Hit {
@@ -200,10 +232,10 @@ export class PlaceService implements PlaceResolver {
   }
 
   /**
-   * Coordinates are answered as given, and a stop's name with that stop (with no other places: asking the
-   * geocoder for them would add its delay and failures to an answer that needs neither). Anything else is geocoded,
-   * with one call, and kept to the metro's surroundings. Null if nothing there matches, or if the text names a town
-   * outside them. Throws INVALID_REQUEST for numbers that are not coordinates, and UpstreamError (or a timeout) if the
+   * Coordinates are answered as given, and a stop's name (or id) with where its poles are (with no other places:
+   * asking the geocoder for them would add its delay and failures to an answer that needs neither). Anything else is
+   * geocoded, with one call, and kept to STCP's area. Null if nothing there matches, or if the text names a town
+   * outside it. Throws INVALID_REQUEST for numbers that are not coordinates, and UpstreamError (or a timeout) if the
    * geocoder fails.
    */
   async locate(text: string): Promise<{ place: ResolvedPlace; otherPlaces: ResolvedPlace[] } | null> {
@@ -218,12 +250,25 @@ export class PlaceService implements PlaceResolver {
     if (!normalize(query)) return null;
 
     const { stops } = (await this.feeds.current()).timetable;
-    const stopAnswer = ({ id, name, lat, lon }: Stop) => ({
-      place: { name, latitude: lat, longitude: lon, source: "stop" as const, stopId: id },
-      otherPlaces: [],
-    });
-    const stop = stopNamed(query, stops);
-    if (stop) return stopAnswer(stop);
+    const stopAnswer = (poles: Stop[]) => {
+      const mean = (v: (s: Stop) => number) => Math.round((poles.reduce((n, s) => n + v(s), 0) / poles.length) * 1e6) / 1e6;
+      return {
+        place: {
+          name: poles[0]!.name,
+          latitude: mean((s) => s.lat),
+          longitude: mean((s) => s.lon),
+          source: "stop" as const,
+          ...(poles.length === 1 ? { stopId: poles[0]!.id } : {}),
+          stopIds: poles.map((s) => s.id),
+        },
+        otherPlaces: [],
+      };
+    };
+    // An id has a digit; a bare word is a name.
+    const byId = /\d/.test(query) ? stops.find((s) => s.id.toLowerCase() === query.toLowerCase()) : undefined;
+    if (byId) return stopAnswer([byId]);
+    const poles = stopsNamed(query, stops);
+    if (poles.length) return stopAnswer(poles);
 
     const area = surroundings(stops);
     const parts = commaParts(query);
@@ -236,10 +281,12 @@ export class PlaceService implements PlaceResolver {
     const q = normalize(name);
 
     // A narrower context than the region can make the name a stop's: "Santo Ovídio, Gaia".
-    const near = context.length ? exactlyNamed(name, stops) : null;
-    if (near && results.some((r) => haversineMeters(r.lat, r.lon, near.lat, near.lon) <= STOP_AREA_RADIUS_M && isIn(r, context))) {
-      return stopAnswer(near);
-    }
+    const there = context.length
+      ? clusters(exactlyNamed(name, stops)).filter((g) =>
+          results.some((r) => isIn(r, context) && g.some((s) => haversineMeters(r.lat, r.lon, s.lat, s.lon) <= STOP_AREA_RADIUS_M)),
+        )
+      : [];
+    if (there.length === 1) return stopAnswer(there[0]!.sort((a, b) => cmp(a.id, b.id)));
 
     const fitOf = (hit: Hit) => placeFit({ name: hit.name, area: defaultArea(hit), category: hit.category }, q);
     // A town of exactly that name elsewhere, and nothing here of that name: not found beats something merely similar.
@@ -334,7 +381,7 @@ const compareRanks = (a: number[], b: number[]) => a.map((x, i) => x - b[i]!).fi
 
 /**
  * What the query names and where it says that is. A part after the last commas is context when it is the region, one of
- * the metro's municipalities or an area of some answer; otherwise it stays in the name. Without a comma, a final
+ * the municipalities above or an area of some answer; otherwise it stays in the name. Without a comma, a final
  * "Porto" is context only if an answer here has the other words in its name and none is named by the whole query
  * ("Univ Porto" stays whole).
  */

@@ -3,8 +3,8 @@
 export const TZ = "Europe/Lisbon";
 
 /**
- * Where a date other than today starts when no time is asked for: after the night trains of the evening before and
- * before the first train of the day.
+ * Where a service day is taken to start: after the last buses of the evening before have mostly ended and before the
+ * first of the day.
  */
 export const DAY_START = "04:00";
 

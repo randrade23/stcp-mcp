@@ -1,8 +1,8 @@
 import { haversineMeters } from "../../lib/geo.js";
 import { cmp } from "../../lib/text.js";
 import { serviceDayStart } from "../../lib/time.js";
-import { uncertainFrom } from "../notices.js";
 import { DAY_SECONDS, type FeedForDate, type Stop, type Trip } from "../feed/index.js";
+import { uncertainFrom } from "../notices.js";
 
 /** The routing network of one query date: everything in it is indexed in a fixed order, so searches are deterministic. */
 
@@ -11,12 +11,21 @@ export interface RTrip {
   line: string;
   headsign: string;
   serviceDate: string;
-  /** Epoch seconds at each position of the route. */
-  arr: number[];
-  dep: number[];
+  /**
+   * The time at position p is `base + arr[p]`, in epoch seconds. A published trip shares the feed's own arrays
+   * (base = the start of its service day), so a network costs little more than its indexes.
+   */
+  base: number;
+  arr: ArrayLike<number>;
+  dep: ArrayLike<number>;
   /** The first position a service notice makes uncertain; the number of positions if none. */
   uncertainFrom: number;
+  /** Set on a trip carrying live times: its timetable times, and the first position with an estimate. */
+  live?: { planned: RTrip; from: number };
 }
+
+export const arrAt = (t: RTrip, p: number) => t.base + t.arr[p]!;
+export const depAt = (t: RTrip, p: number) => t.base + t.dep[p]!;
 
 export interface Route {
   stops: number[];
@@ -37,8 +46,6 @@ export interface Network {
   /** stop -> [route, position] */
   stopRoutes: [number, number][][];
   footpaths: Walk[][];
-  /** Stops the feed's transfers.txt names as places to change. */
-  transferPoints: Set<number>;
 }
 
 export interface WalkModel {
@@ -47,6 +54,8 @@ export interface WalkModel {
   detourFactor: number;
   /** A change may walk to another stop up to this far (straight line). */
   transferRadiusM: number;
+  /** Stops this close stand at the same spot: no walking between them. */
+  sameSpotM: number;
 }
 
 export const walkMetres = (straightM: number, m: WalkModel) => Math.round(straightM * m.detourFactor);
@@ -67,14 +76,19 @@ export function buildNetwork({ previous, current, next }: NetworkFeeds, model: W
   const stops = [...byId.values()].sort((a, b) => cmp(a.id, b.id));
   const stopIndex = new Map(stops.map((s, i) => [s.id, i]));
 
-  // Trips grouped by exact stop sequence.
+  // Trips grouped by exact stop sequence. Trips of a pattern share their stop array, so each is spelled out once.
+  const keys = new Map<readonly string[], string>();
   const groups = new Map<string, { stops: number[]; trips: RTrip[] }>();
   for (const day of days) {
-    const start = serviceDayStart(day.date) / 1000;
+    const base = serviceDayStart(day.date) / 1000;
     for (const trip of day.timetable.tripsOn(day.date)) {
       // Of the day before, only what is still running after midnight.
       if (trip.stopIds.length < 2 || (day === previous && trip.arrivals.at(-1)! < DAY_SECONDS)) continue;
-      add(groups, stopIndex, trip, day.date, start);
+      let key = keys.get(trip.stopIds);
+      if (key === undefined) keys.set(trip.stopIds, (key = trip.stopIds.join(">")));
+      let g = groups.get(key);
+      if (!g) groups.set(key, (g = { stops: trip.stopIds.map((s) => stopIndex.get(s)!), trips: [] }));
+      g.trips.push(rtrip(trip, day.date, base));
     }
   }
   const routes: Route[] = [];
@@ -86,54 +100,60 @@ export function buildNetwork({ previous, current, next }: NetworkFeeds, model: W
   const stopRoutes: [number, number][][] = stops.map(() => []);
   routes.forEach((r, ri) => r.stops.forEach((s, pos) => stopRoutes[s]!.push([ri, pos])));
 
-  const footpaths = stops.map((a, i) => {
-    const out: Walk[] = [];
-    stops.forEach((b, j) => {
-      if (i === j) return;
-      const d = haversineMeters(a.lat, a.lon, b.lat, b.lon);
-      if (d <= model.transferRadiusM) out.push({ to: j, seconds: walkSeconds(d, model), metres: walkMetres(d, model) });
-    });
-    return out;
-  });
-
-  const transferPoints = new Set<number>();
-  for (const t of current.timetable.transfers) {
-    // Type 3 means no transfer is possible.
-    const s = t.type === 3 ? undefined : stopIndex.get(t.fromStopId);
-    if (s !== undefined && t.fromStopId === t.toStopId) transferPoints.add(s);
-  }
-  return { stops, stopIndex, routes, stopRoutes, footpaths, transferPoints };
+  return { stops, stopIndex, routes, stopRoutes, footpaths: footpaths(stops, model) };
 }
 
-function add(
-  groups: Map<string, { stops: number[]; trips: RTrip[] }>,
-  stopIndex: Map<string, number>,
-  trip: Trip,
-  serviceDate: string,
-  start: number,
-): void {
-  const key = trip.stopIds.join(">");
-  let g = groups.get(key);
-  if (!g) groups.set(key, (g = { stops: trip.stopIds.map((s) => stopIndex.get(s)!), trips: [] }));
-  g.trips.push({
-    id: trip.id,
-    line: trip.lineId,
-    headsign: trip.headsign,
-    serviceDate,
-    arr: Array.from(trip.arrivals, (s) => start + s),
-    dep: Array.from(trip.departures, (s) => start + s),
-    uncertainFrom: uncertainFrom(trip, serviceDate),
+const rtrip = (trip: Trip, serviceDate: string, base: number): RTrip => ({
+  id: trip.id,
+  line: trip.lineId,
+  headsign: trip.headsign,
+  serviceDate,
+  base,
+  arr: trip.arrivals,
+  dep: trip.departures,
+  uncertainFrom: uncertainFrom(trip, serviceDate),
+});
+
+/** Walking links between stops within the transfer radius, found through a grid of cells wider than it. */
+function footpaths(stops: readonly Stop[], model: WalkModel): Walk[][] {
+  // Degrees of latitude and longitude that are at least the radius anywhere in mainland Portugal.
+  const dLat = model.transferRadiusM / 110_000;
+  const dLon = model.transferRadiusM / 80_000;
+  const grid = new Map<string, number[]>();
+  const cell = stops.map((s) => [Math.floor(s.lat / dLat), Math.floor(s.lon / dLon)] as const);
+  cell.forEach(([y, x], i) => {
+    const k = `${y}:${x}`;
+    const g = grid.get(k);
+    if (g) g.push(i);
+    else grid.set(k, [i]);
+  });
+  return stops.map((a, i) => {
+    const out: Walk[] = [];
+    const [y, x] = cell[i]!;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        for (const j of grid.get(`${y + dy}:${x + dx}`) ?? []) {
+          const b = stops[j]!;
+          if (i === j) continue;
+          const d = haversineMeters(a.lat, a.lon, b.lat, b.lon);
+          if (d <= model.sameSpotM) out.push({ to: j, seconds: 0, metres: 0 });
+          else if (d <= model.transferRadiusM) out.push({ to: j, seconds: walkSeconds(d, model), metres: walkMetres(d, model) });
+        }
+      }
+    }
+    return out.sort((p, q) => p.to - q.to);
   });
 }
 
 /** Orders the trips of one stop sequence and splits them so that no trip of a group overtakes another. */
-function splitFifo(trips: RTrip[]): RTrip[][] {
-  const sorted = [...trips].sort((a, b) => a.dep[0]! - b.dep[0]! || cmp(a.id, b.id) || cmp(a.serviceDate, b.serviceDate));
+export function splitFifo(trips: RTrip[]): RTrip[][] {
+  const sorted = [...trips].sort((a, b) => depAt(a, 0) - depAt(b, 0) || cmp(a.id, b.id) || cmp(a.serviceDate, b.serviceDate));
   const subs: RTrip[][] = [];
   for (const r of sorted) {
     const fits = subs.find((sub) => {
       const last = sub[sub.length - 1]!;
-      return r.dep.every((x, i) => x >= last.dep[i]! && r.arr[i]! >= last.arr[i]!);
+      for (let i = 0; i < r.dep.length; i++) if (depAt(r, i) < depAt(last, i) || arrAt(r, i) < arrAt(last, i)) return false;
+      return true;
     });
     if (fits) fits.push(r);
     else subs.push([r]);

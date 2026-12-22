@@ -2,10 +2,10 @@
 import { strToU8, zipSync } from "fflate";
 import { FeedStore, type FeedStoreOptions } from "../src/services/feed/index.js";
 
-export const PAGE_URL = "https://www.metrodoporto.pt/pages/337";
-export const OPERATOR_ZIP = "https://www.metrodoporto.pt/metrodoporto/uploads/document/file/794/google_transit.zip";
-export const CKAN_SEARCH = "https://dadosabertos.cm-porto.pt/api/3/action/package_search?fq=name:horarios-paragens-e-rotas-metro-porto";
+export const CKAN_SHOW = "https://dadosabertos.cm-porto.pt/api/3/action/package_show?id=horarios-paragens-e-rotas-stcp";
 export const PORTAL = "https://dadosabertos.cm-porto.pt/dataset/x/resource";
+/** Where `standard` puts the newest file. */
+export const NEWEST = `${PORTAL}/newest/gtfs.zip`;
 
 /** Monday 2026-12-21, noon in Lisbon. */
 export const NOW = Date.parse("2026-12-21T12:00:00Z");
@@ -27,7 +27,7 @@ export interface FeedSpec {
 /**
  * Stops S1 "Um", S2 "Dois, Norte" and S3 "Três" (zones Z1, Z1, Z2).
  * Line A: weekdays (06:01 and 23:50 -> 24:10), Saturdays, Sundays. Line Bx (route "Bexp"): weekdays only.
- * 8 December is a holiday: A swaps to the Sunday service; Bx is left running, as in the real feed.
+ * 8 December is a holiday: A swaps to the Sunday service; Bx is left running.
  */
 export function feedFiles(spec: FeedSpec = {}): Record<string, string> {
   const from = (spec.from ?? "2026-09-07").replaceAll("-", "");
@@ -92,26 +92,15 @@ export const zipFiles = (files: Record<string, string>, mtime = "2026-10-20T15:0
 
 export const feedZip = (spec: FeedSpec = {}) => zipFiles(feedFiles(spec), spec.mtime);
 
-export const page = (...links: [href: string, label: string][]) =>
-  `<html><ul class='documents'>${links
-    .map(([href, label]) => `<li><a target="blank" data-ignore="true" href="${href}">\n  <span>${label}</span>\n</a></li>`)
-    .join("")}</ul></html>`;
+type Resource = [url: string, name: string, format?: string, size?: number];
 
-export const OPERATOR_PAGE = page(
-  ["/metrodoporto/uploads/document/file/807/horarios.pdf", "Horários"],
-  [new URL(OPERATOR_ZIP).pathname, "GTFS Horários  (para aplicações)"],
-);
-
-export const ckan = (...resources: [url: string, name: string, format?: string][]) =>
+/** A `package_show` answer. */
+export const ckan = (...resources: Resource[]) =>
   JSON.stringify({
+    success: true,
     result: {
-      results: [
-        { name: "something-else", resources: [] },
-        {
-          name: "horarios-paragens-e-rotas-metro-porto",
-          resources: resources.map(([url, name, format = "ZIP"]) => ({ url, name, format, last_modified: "2026-09-04T12:00:00" })),
-        },
-      ],
+      name: "horarios-paragens-e-rotas-stcp",
+      resources: resources.map(([url, name, format = "ZIP", size]) => ({ url, name, format, size: size ?? null, last_modified: "2026-09-04T12:00:00" })),
     },
   });
 
@@ -154,12 +143,15 @@ export function fakeSources(routes: Record<string, Reply> = {}, now = NOW): Fake
   return fake;
 }
 
-/** An operator serving `zip`, and a portal serving the given files, newest first by name. */
-export function standard(zip: Uint8Array = feedZip(), portal: Uint8Array[] = []): Fake {
-  const routes: Record<string, Reply> = { [PAGE_URL]: OPERATOR_PAGE, [OPERATOR_ZIP]: zip };
-  routes[CKAN_SEARCH] = portal.length
-    ? ckan(...portal.map((_, i): [string, string] => [`${PORTAL}/${i}/___`, `GTFS STCP ${String(28 - i).padStart(2, "0")}-09-2026`]))
-    : 503;
-  portal.forEach((z, i) => (routes[`${PORTAL}/${i}/___`] = z));
+/** A portal offering `zip` as its newest file, then `older`, newest first by name. */
+export function standard(zip: Uint8Array = feedZip(), older: Uint8Array[] = []): Fake {
+  const routes: Record<string, Reply> = {
+    [CKAN_SHOW]: ckan(
+      [NEWEST, "GTFS STCP 28-12-2026 Mais Recente"],
+      ...older.map((_, i): Resource => [`${PORTAL}/${i}/___`, `GTFS STCP ${String(28 - i).padStart(2, "0")}-09-2026`]),
+    ),
+    [NEWEST]: zip,
+  };
+  older.forEach((z, i) => (routes[`${PORTAL}/${i}/___`] = z));
   return fakeSources(routes);
 }

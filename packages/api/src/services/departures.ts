@@ -1,198 +1,249 @@
-/** Departure boards by the timetable. See schedule.ts for how service times become instants. */
-import { AppError, badRequest } from "../lib/errors.js";
-import { cmp } from "../lib/text.js";
-import { addDays, DAY_START, epochToLisbonIso, lisbonNow, lisbonToEpoch } from "../lib/time.js";
-import { callsOnDay, type DatedCall, type FeedForDate, type FeedStore, serviceDays } from "./feed/index.js";
-import { noticeField, noticesFor, uncertainFlag } from "./notices.js";
-import {
-  dayName,
-  departureInstant,
-  feedIfPublished,
-  feedRef,
-  isNotPublished,
-  lineAtStop,
-  lineNotAtStop,
-  notRunningReason,
-  requireLine,
-  requireStop,
-  stopRef,
-  TIMETABLE_ONLY,
-} from "./schedule.js";
+/** Departure boards: the published timetable merged with the buses on the road. */
+import { AppError } from "../lib/errors.js";
+import { cmp, cmpLineNumber } from "../lib/text.js";
+import { addDays, epochToLisbonIso, epochToLisbonTime, lisbonNow, lisbonToEpoch, serviceDayStart } from "../lib/time.js";
+import { callsOnDay, type FeedStore, serviceDays, type ServiceDays, type Timetable, type Trip } from "./feed/index.js";
+import { emptySnapshot, type LiveData, liveKey, type LiveRun, type LiveSnapshot } from "./live/types.js";
+import { noticeField, uncertainFrom } from "./notices.js";
+import { feedIfPublished, isNotPublished, lineAtStop, lineInfo, lineNotAtStop, requireLine, requireStop, timetableRef } from "./schedule.js";
+import { stopView } from "./stops.js";
 
 export const DEFAULT_LIMIT = 20;
-/** How far ahead to look for the next departure when nothing is left. */
-const NEXT_SEARCH_DAYS = 14;
+/** A published trip that should have left this long ago, with no bus on it, is not on the road. */
+export const NOT_SEEN_AFTER_S = 10 * 60;
+
+/** A live layer that fails is one that knows nothing: the timetable still answers. */
+export async function liveAt(live: LiveData, now: number): Promise<LiveSnapshot> {
+  try {
+    return await live.snapshot(now);
+  } catch {
+    return emptySnapshot(now, "Live data is unavailable.");
+  }
+}
+
+/** Live data is about buses on the road now: today's, tomorrow's first ones late tonight, last night's in the small hours. */
+export function liveApplies(date: string, afterMs: number, now: number): boolean {
+  const { date: today, time } = lisbonNow(now);
+  return date === today || (date === addDays(today, 1) && afterMs - now < 3 * 3600_000) || (date === addDays(today, -1) && time < "04:00");
+}
+
+/** `realtimeAvailable`, and why not when live data was wanted: unavailable never means "no buses". */
+/**
+ * Whether a published trip with no bus on it can be taken as not running: only a whole, fresh picture of a fleet that
+ * runs another timetable says so. Just after connecting most buses have simply not reported yet.
+ */
+export const absenceProves = (snap: LiveSnapshot) => snap.status.available && !snap.status.partial && snap.matchesTimetable === false;
+
+export const realtimeFields = (snap: LiveSnapshot | null) => ({
+  realtimeAvailable: snap?.status.available ?? false,
+  ...(snap?.status.available && snap.status.partial ? { realtimePartial: true as const } : {}),
+  ...(snap && !snap.status.available ? { realtimeError: snap.status.error ?? "No live positions are available right now." } : {}),
+});
+
+/** A scheduled time and, when the bus on it says, the estimated one, in the fields every row uses. */
+export function timing(scheduledMs: number, etaMs: number | null) {
+  return {
+    scheduledTime: epochToLisbonTime(scheduledMs),
+    scheduled: epochToLisbonIso(scheduledMs),
+    realtime: etaMs !== null,
+    estimatedTime: etaMs === null ? null : epochToLisbonTime(etaMs),
+    estimated: etaMs === null ? null : epochToLisbonIso(etaMs),
+    delayMinutes: etaMs === null ? null : Math.round((etaMs - scheduledMs) / 60_000),
+    ...(etaMs === null ? {} : { estimateSource: "position" as const }),
+  };
+}
+
+/** Index into `run.reference` of the call at `index` of a trip with these stops; -1 if the reference does not call there. */
+export function positionIn(run: LiveRun, stopIds: readonly string[], index: number): number {
+  const ref = run.reference?.stopIds;
+  if (!ref || ref === stopIds || ref[index] === stopIds[index]) return ref ? index : -1;
+  // Loops call a stop twice: take the call nearest to the same position.
+  let best = -1;
+  ref.forEach((id, i) => {
+    if (id === stopIds[index] && (best < 0 || Math.abs(i - index) < Math.abs(best - index))) best = i;
+  });
+  return best;
+}
+
+/** Runs of buses the published timetable does not have, but which have a schedule of their own; one per trip, the freshest. */
+export function liveOnlyRuns(snap: LiveSnapshot): LiveRun[] {
+  const byTrip = new Map<string, LiveRun>();
+  for (const r of snap.runs) {
+    if (r.match !== "profile" || !r.scheduled || !r.reference || !r.fix.tripId) continue;
+    const key = liveKey(r.serviceDate, r.fix.tripId);
+    const seen = byTrip.get(key);
+    if (!seen || r.fix.fixAt > seen.fix.fixAt) byTrip.set(key, r);
+  }
+  return [...byTrip.values()];
+}
+
+const lineNames = new WeakMap<Timetable, Map<string, string | null>>();
+export function lineNameOf(t: Timetable, lineId: string): string | null {
+  let names = lineNames.get(t);
+  if (!names) lineNames.set(t, (names = new Map()));
+  let name = names.get(lineId);
+  if (name === undefined) {
+    const line = t.line(lineId);
+    names.set(lineId, (name = line ? lineInfo(t, line).name : null));
+  }
+  return name;
+}
+
+/** The feed's stop_sequence of a call. */
+export const sequenceAt = (t: Timetable, trip: Trip, index: number) => t.pattern(trip.patternId)?.sequences?.[index] ?? index + 1;
 
 export interface BoardOptions {
   after?: string; // "HH:mm"
   line?: string;
-  direction?: 0 | 1;
-  /** Only trains that go on to this stop id, with the arrival there. */
-  to?: string;
   limit?: number;
   now: number;
 }
 
-type Call = DatedCall & { at: number; scheduledTime: string; scheduled: string };
-
-const timed = (c: DatedCall): Call => ({ ...c, ...departureInstant(c.serviceDate, c.trip.departures[c.index]!) });
-const order = (a: Call, b: Call) =>
-  a.at - b.at || cmp(a.trip.lineId, b.trip.lineId) || a.trip.direction - b.trip.direction || cmp(a.serviceDate, b.serviceDate) || cmp(a.trip.id, b.trip.id) || a.index - b.index;
-const departsHere = (c: DatedCall) => c.index < c.trip.stopIds.length - 1;
-/** Where the trip calls at `to` after this call; -1 if it does not. */
-const indexOfLater = (c: { trip: DatedCall["trip"]; index: number }, to: string) => c.trip.stopIds.indexOf(to, c.index + 1);
-
-/** A departure row; with `to`, also when that train gets there. */
-function row(c: Call, to?: string) {
-  const j = to === undefined ? -1 : indexOfLater(c, to);
-  const arrival = j < 0 ? null : departureInstant(c.serviceDate, c.trip.arrivals[j]!);
-  return {
-    line: c.trip.lineId,
-    headsign: c.trip.headsign,
-    direction: c.trip.direction,
-    scheduledTime: c.scheduledTime,
-    scheduled: c.scheduled,
-    realtime: false as const,
-    tripId: c.trip.id,
-    serviceDate: c.serviceDate,
-    ...(arrival ? { arrivalTime: arrival.scheduledTime, arrival: arrival.scheduled } : {}),
-    ...uncertainFlag(c.trip, c.serviceDate, j < 0 ? c.index : j),
-  };
+interface Row {
+  trip: Trip;
+  tripId: string;
+  serviceDate: string;
+  index: number;
+  scheduled: number;
+  eta: number | null;
+  run: LiveRun | null;
+  t: Timetable;
 }
 
 /**
- * The first or last of one service date's departures, per line, direction and headsign (the last train of a direction
- * may turn back early). With `to` every train listed gets there, so there is just one. `calls` are in time order.
+ * Every call at a stop the board is about, with the bus on it if there is one. Published trips the bus has already
+ * passed are gone; late ones stay, even from the night before; buses the timetable does not have are added.
  */
-function ends(calls: Call[], which: "first" | "last", to?: string) {
-  const picked = new Map<string, Call>();
-  for (const c of calls) {
-    const key = to === undefined ? `${c.trip.lineId}\n${c.trip.direction}\n${c.trip.headsign}` : "";
-    if (which === "last" || !picked.has(key)) picked.set(key, c);
+function calls(days: ServiceDays, stopId: string, snap: LiveSnapshot | null, now: number) {
+  const starts = new Map<string, number>();
+  const dayStart = (d: string) => starts.get(d) ?? starts.set(d, serviceDayStart(d)).get(d)!;
+  const rows: Row[] = [];
+  const seen = new Set<string>();
+  let notSeen: Row[] = [];
+
+  const published = (trip: Trip, serviceDate: string, index: number, t: Timetable) => {
+    const key = liveKey(serviceDate, trip.id);
+    if (seen.has(`${key}\n${index}`)) return;
+    seen.add(`${key}\n${index}`);
+    const run = snap?.byTrip.get(key) ?? null;
+    const start = dayStart(serviceDate);
+    const row: Row = { trip, tripId: trip.id, serviceDate, index, scheduled: start + trip.departures[index]! * 1000, eta: null, run, t };
+    if (run) {
+      const i = positionIn(run, trip.stopIds, index);
+      if (i >= 0 && run.nextIndex !== null && i < run.nextIndex) return; // already passed
+      row.eta = i >= 0 ? (run.etas[i] ?? null) : null;
+    } else if (
+      snap &&
+      absenceProves(snap) &&
+      start + trip.departures[0]! * 1000 < now - NOT_SEEN_AFTER_S * 1000 &&
+      start + trip.arrivals.at(-1)! * 1000 > now
+    ) {
+      notSeen.push(row);
+      return;
+    }
+    rows.push(row);
+  };
+  for (const c of callsOnDay(days, stopId)) published(c.trip, c.serviceDate, c.index, c.day.timetable);
+
+  if (snap) {
+    const dayOf = (d: string) => (d === days.current.date ? days.current : d === days.previous?.date ? days.previous : null);
+    // Last night's buses running late are due after midnight although their scheduled time is before it.
+    for (const run of snap.byTrip.values()) {
+      const day = run.trip && dayOf(run.serviceDate);
+      if (!day) continue;
+      run.trip!.stopIds.forEach((id, i) => {
+        const at = positionIn(run, run.trip!.stopIds, i);
+        if (id === stopId && at >= 0 && run.etas[at] != null) published(run.trip!, run.serviceDate, i, day.timetable);
+      });
+    }
+    for (const run of liveOnlyRuns(snap)) {
+      const day = dayOf(run.serviceDate);
+      if (!day) continue;
+      run.reference!.stopIds.forEach((id, index) => {
+        if (id !== stopId || (run.nextIndex !== null && index < run.nextIndex)) return;
+        rows.push({ trip: run.reference!, tripId: run.fix.tripId!, serviceDate: run.serviceDate, index, scheduled: run.scheduled![index]!, eta: run.etas[index] ?? null, run, t: day.timetable });
+      });
+    }
   }
-  return [...picked.values()]
-    .sort((a, b) => cmp(a.trip.lineId, b.trip.lineId) || a.trip.direction - b.trip.direction || order(a, b))
-    .map((c) => {
-      const { realtime: _, ...r } = row(c, to);
-      return r;
-    });
+  return { rows, notSeen };
 }
 
-export async function departureBoard(feeds: FeedStore, stopId: string, date: string, opts: BoardOptions) {
+const due = (r: Row) => r.eta ?? r.scheduled;
+
+export async function departureBoard(feeds: FeedStore, live: LiveData, stopId: string, date: string, opts: BoardOptions) {
   const today = lisbonNow(opts.now).date;
-  // "Now" is floored to the minute, so a train due this minute is still listed.
-  const afterEpoch = opts.after ? lisbonToEpoch(date, opts.after) : date === today ? opts.now - (opts.now % 60_000) : lisbonToEpoch(date, DAY_START);
+  // "Now" is floored to the minute, so a bus due this minute is still listed.
+  const afterEpoch = opts.after ? lisbonToEpoch(date, opts.after) : date === today ? opts.now - (opts.now % 60_000) : lisbonToEpoch(date, "00:00");
 
   const days = await serviceDays(feeds, date).catch(async (e: unknown) => {
-    throw await withStillRunning(feeds, e, stopId, date, afterEpoch);
+    throw await withStillRunning(feeds, e, date);
   });
   const t = days.current.timetable;
   const p = days.previous?.timetable;
   const stop = requireStop(stopId, t, p);
   const line = opts.line === undefined ? undefined : requireLine(opts.line, t, p);
   if (line && ![t, p].some((x) => x && lineAtStop(x, line.id, stop.id))) throw lineNotAtStop(line, stop);
-  const destination = opts.to === undefined ? undefined : requireStop(opts.to, t, p);
-  if (destination?.id === stop.id) throw badRequest("SAME_STOP", "Origin and destination are the same stop.");
-  const to = destination?.id;
 
-  const wanted = (c: { trip: DatedCall["trip"] }) => (!line || c.trip.lineId === line.id) && (opts.direction === undefined || c.trip.direction === opts.direction);
-  /** A departure the question is about. */
-  const asked = (c: DatedCall) => departsHere(c) && wanted(c) && (to === undefined || indexOfLater(c, to) >= 0);
-  const serviceDate = (day: FeedForDate) => callsOnDay({ date: day.date, current: day, previous: null }, stop.id).filter(asked).map(timed).sort(order);
+  const snap = liveApplies(date, afterEpoch, opts.now) ? await liveAt(live, opts.now) : null;
+  const matches = snap?.matchesTimetable ?? null;
+  const { rows, notSeen } = calls(days, stop.id, snap, opts.now);
+  const wanted = (r: Row) => (!line || r.trip.lineId === line.id) && due(r) >= afterEpoch;
+  const ends = (r: Row) => r.index === r.trip.stopIds.length - 1;
 
-  const upcoming = callsOnDay(days, stop.id).filter(wanted).map(timed).sort(order).filter((c) => c.at >= afterEpoch);
-  const departures = upcoming.filter(asked);
+  const upcoming = rows.filter(wanted);
+  const departing = upcoming
+    .filter((r) => !ends(r))
+    .sort((a, b) => due(a) - due(b) || cmpLineNumber(a.trip.lineId, b.trip.lineId) || cmp(a.tripId, b.tripId) || a.index - b.index);
   const limit = opts.limit ?? DEFAULT_LIMIT;
 
-  // "Last metro": of the date asked for, unless the question is in the small hours while last night's trips still run.
-  const nightBefore = (opts.after !== undefined || date === today) && departures.some((c) => c.serviceDate !== date);
-  const lastDay = nightBefore ? days.previous! : days.current;
+  const departures = departing.slice(0, limit).map((r) => {
+    const feedLine = r.t.line(r.trip.lineId);
+    return {
+      line: r.trip.lineId,
+      lineName: lineNameOf(r.t, r.trip.lineId),
+      color: feedLine?.color ?? null,
+      headsign: r.trip.headsign,
+      direction: r.trip.direction,
+      patternId: r.trip.patternId,
+      tripId: r.tripId,
+      serviceDate: r.serviceDate,
+      ...timing(r.scheduled, r.eta),
+      vehicleId: r.eta === null ? null : r.run!.fix.vehicleId,
+      stopSequence: sequenceAt(r.t, r.trip, r.index),
+      ...(r.eta === null && (matches === false || r.index >= uncertainFrom(r.trip, r.serviceDate)) ? { uncertain: true as const } : {}),
+    };
+  });
 
-  // No train ever makes this ride, whatever the day: say so instead of looking for the next one.
-  const direct =
-    to === undefined ||
-    [t, p].some((x) => x?.callsAt(stop.id).some((c) => wanted(c) && indexOfLater(c, to) >= 0));
-  const left =
-    departures.length || !direct
-      ? undefined
-      : await nothingLeft(feeds, days.current, stop.id, date, { line: line?.id, direction: opts.direction, to, asked });
+  // Buses with an estimate here but no schedule to hang it on (the fallback feed gives no start time).
+  const unmatchedRealtime = (snap?.byStop.get(stop.id) ?? [])
+    .filter((c) => !c.run.trip && !c.run.scheduled && c.eta >= afterEpoch && (!line || c.run.reference?.lineId === line.id))
+    .map((c) => ({ tripId: c.run.fix.tripId, vehicleId: c.run.fix.vehicleId, stopSequence: c.index + 1, estimated: epochToLisbonIso(c.eta) }));
 
-  const involved = [date, lastDay.date, ...departures.slice(0, limit).map((c) => c.serviceDate)];
-  // A board from the small hours is also about the evening before, even when a notice left none of its trains.
-  if (afterEpoch < lisbonToEpoch(date, DAY_START)) involved.push(addDays(date, -1));
-  if (left?.nextDeparture) involved.push(left.nextDeparture.serviceDate);
-
-  const name = (id: string) => stopRef(t.stop(id) ? t : p!, id);
   return {
-    stop: { ...name(stop.id), zone: stop.zone },
-    ...(to === undefined ? {} : { to: name(to) }),
+    stop: stopView(t.stop(stop.id) ? t : p!, stop),
     date,
     after: epochToLisbonIso(afterEpoch),
-    ...TIMETABLE_ONLY,
-    feed: feedRef(days.current.feed),
-    ...(days.previous && days.previous.timetable !== t ? { previousFeed: feedRef(days.previous.feed) } : {}),
-    ...noticeField(involved),
-    earlyDeparturesMayBeMissing: days.previous === null,
-    departures: departures.slice(0, limit).map((c) => row(c, to)),
-    truncated: departures.length > limit,
-    arrivalsOnly: upcoming.filter((c) => !departsHere(c)).length,
-    firstDepartures: ends(serviceDate(days.current), "first", to),
-    lastDepartures: ends(serviceDate(lastDay), "last", to),
-    ...(left ? { nothingLeft: left } : {}),
-    ...(direct
-      ? {}
-      : {
-          noDirectTrain: `No train goes from ${name(stop.id).name} to ${name(to!).name} without a change${line || opts.direction !== undefined ? " with these filters" : ""}. Use the journey planner (plan_trip, GET /plan).`,
-        }),
+    timetable: timetableRef(days.current.feed, matches),
+    ...realtimeFields(snap),
+    unreliableEtasIgnored: 0,
+    arrivalsOnly: upcoming.filter(ends).length,
+    notSeenOnRoad: notSeen.filter((r) => wanted(r) && !ends(r)).length,
+    departures,
+    truncated: departing.length > limit,
+    unmatchedRealtime,
+    ...(days.previous === null ? { earlyDeparturesMayBeMissing: true } : {}),
+    ...noticeField([date, ...(afterEpoch < lisbonToEpoch(date, "04:00") ? [addDays(date, -1)] : []), ...departures.map((d) => d.serviceDate)]),
   };
 }
 
-async function nothingLeft(
-  feeds: FeedStore,
-  current: FeedForDate,
-  stopId: string,
-  date: string,
-  f: { line?: string; direction?: 0 | 1; to?: string; asked: (c: DatedCall) => boolean },
-): Promise<{ message: string; nextDeparture: ReturnType<typeof row> | null; noTimetableDate?: string }> {
-  const t = current.timetable;
-  const everDeparts = t.callsAt(stopId).some(
-    ({ trip, index }) =>
-      index < trip.stopIds.length - 1 &&
-      (!f.line || trip.lineId === f.line) &&
-      (f.direction === undefined || trip.direction === f.direction) &&
-      (f.to === undefined || indexOfLater({ trip, index }, f.to) >= 0),
-  );
-  if (!everDeparts) return { message: "No trip leaves this stop with these filters: trips only end here.", nextDeparture: null };
-
-  const lineIdle = f.line && !t.tripsOn(date).some((x) => x.lineId === f.line) ? ` ${notRunningReason(t, f.line, date).reason}` : "";
-  const why = noticesFor([date]).map((n) => ` ${n.text}`).join("");
-  const message = `No departures are left on ${dayName(date)} ${date} for this request.${lineIdle}${why}`;
-
-  for (let i = 1, d = addDays(date, 1); i <= NEXT_SEARCH_DAYS; i++, d = addDays(d, 1)) {
-    const day = await feedIfPublished(feeds, d);
-    if (!day) {
-      return {
-        message: `${message} No timetable for ${d} is available, so the next departure is unknown. This does not mean there is no service.`,
-        nextDeparture: null,
-        noTimetableDate: d,
-      };
-    }
-    const first = callsOnDay({ date: d, current: day, previous: null }, stopId).filter(f.asked).map(timed).sort(order)[0];
-    if (first) return { message, nextDeparture: row(first, f.to) };
-  }
-  return { message: `${message} None in the following ${NEXT_SEARCH_DAYS} days either.`, nextDeparture: null };
-}
-
-/**
- * An uncovered date stays an error. But if the night before still has trips to come (1 January, 00:20), say where to
- * find them.
- */
-async function withStillRunning(feeds: FeedStore, error: unknown, stopId: string, date: string, afterEpoch: number): Promise<unknown> {
+/** An uncovered date stays an error. But the night before may still have trips to come: say where to find them. */
+async function withStillRunning(feeds: FeedStore, error: unknown, date: string): Promise<unknown> {
   if (!isNotPublished(error)) return error;
   const e = error as AppError;
   const yesterday = addDays(date, -1);
   const day = await feedIfPublished(feeds, yesterday);
-  const running = day && callsOnDay({ date: yesterday, current: day, previous: null }, stopId).some((c) => departsHere(c) && timed(c).at >= afterEpoch);
+  const end = serviceDayStart(yesterday) + 24 * 3600_000;
+  const running = day && day.timetable.tripsOn(yesterday).some((x) => serviceDayStart(yesterday) + x.arrivals.at(-1)! * 1000 > end);
   if (!running) return e;
   return new AppError(e.status, e.code, `${e.message} Trips of ${yesterday} are still running: ask for date ${yesterday} with after=23:59.`, {
     ...e.details,

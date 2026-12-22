@@ -1,8 +1,34 @@
+import { cmp } from "../../lib/text.js";
 import { addDays, lisbonNow } from "../../lib/time.js";
 import { FeedStore, type FeedStoreOptions } from "./store.js";
 
 /** The check fails when fewer than this many days, today included, have a timetable. */
-export const MIN_DAYS = 7;
+export const MIN_DAYS = 5;
+
+/** The columns of each file we read, as STCP publishes them (checked live 2026-12-22). */
+export const EXPECTED_SCHEMA: Readonly<Record<string, string>> = {
+  "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date",
+  "calendar_dates.txt": "service_id,date,exception_type",
+  "feed_info.txt": "feed_publisher_name,feed_publisher_url,feed_lang,feed_start_date,feed_end_date,feed_contact_email,feed_contact_url,feed_version",
+  "routes.txt": "agency_id,route_id,route_short_name,route_type,route_long_name,route_url,route_color,route_text_color,route_sort_order",
+  "stop_times.txt": "shape_dist_traveled,trip_id,arrival_time,departure_time,stop_id,stop_sequence,timepoint",
+  "stops.txt": "stop_lat,stop_lon,stop_id,stop_code,stop_name,zone_id,stop_url",
+  "trips.txt": "route_id,service_id,trip_id,trip_headsign,wheelchair_accessible,block_id,direction_id,shape_id",
+};
+
+/** What changed against the expected files and columns, in any order; empty if nothing did. */
+export function schemaChanges(columns: Readonly<Record<string, string>>, expected: Readonly<Record<string, string>>): string[] {
+  const names = (s: string | undefined) => (s ? s.split(",").map((c) => c.trim().replace(/^"|"$/g, "")) : []);
+  return [...new Set([...Object.keys(expected), ...Object.keys(columns)])].sort(cmp).flatMap((file) => {
+    if (!(file in columns)) return [`${file} is gone`];
+    if (!(file in expected)) return [`${file} is new`];
+    const now = names(columns[file]);
+    const then = names(expected[file]);
+    const gone = then.filter((c) => !now.includes(c));
+    const added = now.filter((c) => !then.includes(c));
+    return [...(gone.length ? [`${file} lost ${gone.join(", ")}`] : []), ...(added.length ? [`${file} gained ${added.join(", ")}`] : [])];
+  });
+}
 
 export interface CheckResult {
   ok: boolean;
@@ -12,18 +38,21 @@ export interface CheckResult {
   summary: string;
 }
 
-/** Loads every source with the API's own code: discovery and parsing must work, with enough days left. */
-export async function checkFeeds(options: FeedStoreOptions = {}): Promise<CheckResult> {
+/** Loads every source with the API's own code: discovery and parsing must work, with enough days left and the same schema. */
+export async function checkFeeds(options: FeedStoreOptions = {}, expected = EXPECTED_SCHEMA): Promise<CheckResult> {
   const now = options.now ?? Date.now;
   // Never from a disk copy: the check is about the sources themselves.
   const store = new FeedStore({ ...options, dataDir: undefined });
-  const statuses = await store.refresh({ portal: true });
+  const statuses = await store.refresh();
   const today = lisbonNow(now()).date;
   let days = 0;
   while (days < 366 && store.peek(addDays(today, days))) days++;
 
-  // The portal is only a fallback: its failure is reported but does not fail the check by itself.
-  const failed = statuses.filter((s) => !s.ok && s.source !== "portal");
+  const failed = statuses.filter((s) => !s.ok);
+  const loaded = store.loaded();
+  // The newest portal file is the one whose shape tells what is to come.
+  const portal = loaded.find((l) => l.feed.source === "portal");
+  const changes = portal ? schemaChanges(portal.timetable.columns, expected) : [];
   let ok = true;
   let reason = `OK: ${days} days of timetable from ${today}.`;
   if (failed.length) {
@@ -32,12 +61,14 @@ export async function checkFeeds(options: FeedStoreOptions = {}): Promise<CheckR
   } else if (days < MIN_DAYS) {
     ok = false;
     reason = `FAIL: only ${days} days of timetable remain from ${today} (need ${MIN_DAYS}).`;
+  } else if (changes.length) {
+    ok = false;
+    reason = `FAIL: the feed's schema changed: ${changes.join("; ")}.`;
   }
 
   const lines = [`## Feed check ${today}`, "", reason, "", "| source | state |", "|---|---|"];
   for (const s of statuses) lines.push(`| ${s.source} | ${s.ok ? "ok" : s.error} |`);
   lines.push("", "| source | published | valid | stops | lines | trips |", "|---|---|---|---|---|---|");
-  const loaded = store.loaded();
   for (const { feed: f, timetable: t } of loaded) {
     lines.push(`| ${f.source} | ${f.publishedAt} | ${f.validFrom} to ${f.validUntil} | ${t.stops.length} | ${t.lines.length} | ${t.trips.length} |`);
   }

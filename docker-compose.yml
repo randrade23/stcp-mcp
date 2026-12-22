@@ -6,12 +6,12 @@ services:
       target: api
     image: stcp-mcp-api
     restart: unless-stopped
-    mem_limit: 256m
+    mem_limit: 384m
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     environment:
-      # The held timetables, so a restart keeps them when the operator's file has changed or its site is down.
+      # The held timetables, so a restart keeps them while the open-data portal is down.
       STCP_DATA_DIR: /data
     volumes:
       - feeds:/data
@@ -51,5 +51,5 @@ services:
       start_period: 10s
 
 volumes:
-  # Operator data with no stated licence: local only.
+  # Downloaded timetables (CC0), kept across restarts.
   feeds:

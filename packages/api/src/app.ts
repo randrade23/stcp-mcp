@@ -5,10 +5,11 @@ import { AppError, UpstreamError } from "./lib/errors.js";
 import { logRequestError } from "./lib/log.js";
 import type { RouteDeps } from "./routes/types.js";
 import { feedOptionsFromEnv, FeedStore } from "./services/feed/index.js";
+import { emptySnapshot, type LiveData } from "./services/live/types.js";
 import { PlaceService } from "./services/places.js";
 
 // Route modules, one import each (see routes/types.ts). Keep each under its own heading to avoid merge conflicts.
-// Stops, lines, fares, status:
+// Stops and lines:
 import { networkRoutes } from "./routes/network.js";
 
 // Departures, schedules, trips:
@@ -17,11 +18,19 @@ import { timetableRoutes } from "./routes/timetables.js";
 // Planner:
 import { planRoutes } from "./routes/plan.js";
 
+// Vehicles:
+import { liveRoutes } from "./routes/live.js";
+
+// Service changes:
+import { alertRoutes } from "./routes/alerts.js";
+
 export interface AppDeps {
   /** Optional shared secret; when set, requests must send `Authorization: Bearer <token>`. */
   apiToken?: string;
   /** Defaults to a store configured from the environment. It fetches nothing until a request needs it. */
   feeds?: FeedStore;
+  /** The buses on the road; without it, answers come from the timetable alone. */
+  live?: LiveData;
   now?: () => number;
 }
 
@@ -75,10 +84,11 @@ export function createApp(deps: AppDeps = {}) {
 
   const now = deps.now ?? Date.now;
   const feeds = deps.feeds ?? new FeedStore({ ...feedOptionsFromEnv(), now });
-  const routeDeps: RouteDeps = { feeds, now, places: new PlaceService(feeds, { now }) };
+  const live = deps.live ?? { snapshot: async (at: number) => emptySnapshot(at) };
+  const routeDeps: RouteDeps = { feeds, now, places: new PlaceService(feeds, { now }), live };
 
   // Domain routes, one `app.route("/", xRoutes(routeDeps))` each, under its heading (see docs/plan.md).
-  // Stops, lines, fares, status:
+  // Stops and lines:
   app.route("/", networkRoutes(routeDeps));
 
   // Departures, schedules, trips:
@@ -86,6 +96,12 @@ export function createApp(deps: AppDeps = {}) {
 
   // Planner:
   app.route("/", planRoutes(routeDeps));
+
+  // Vehicles:
+  app.route("/", liveRoutes(routeDeps));
+
+  // Service changes:
+  app.route("/", alertRoutes(routeDeps));
 
   return app;
 }

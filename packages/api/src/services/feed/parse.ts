@@ -4,10 +4,10 @@ import { type CalendarException, type CalendarRow, ServiceCalendar } from "./cal
 import { csvRecords } from "./csv.js";
 import { fareKey, Timetable } from "./timetable.js";
 import type { Fare, IsoDate, Line, Pattern, Stop, Transfer, Trip } from "./types.js";
-import { MAX_UNZIPPED_BYTES, unzipText } from "./zip.js";
+import { decodeText, MAX_UNZIPPED_BYTES, unzipBytes, unzipBytesAsync } from "./zip.js";
 
 const FILES = new Set(
-  ["stops", "routes", "trips", "stop_times", "calendar", "calendar_dates", "fare_attributes", "fare_rules", "shapes", "transfers", "feed_info"].map(
+  ["stops", "routes", "trips", "stop_times", "calendar", "calendar_dates", "fare_attributes", "fare_rules", "transfers", "feed_info"].map(
     (n) => `${n}.txt`,
   ),
 );
@@ -20,26 +20,55 @@ const broken = (what: string) => new UpstreamError(`The GTFS feed cannot be used
 /** V8 keeps a whole file alive behind a substring of it; this copies the few strings we keep. */
 const own = (s: string) => Buffer.from(s).toString();
 
+type Files = Map<string, Uint8Array>;
+
 interface Table {
   rows: Iterable<string[]>;
   /** Column index, -1 if absent. */
   col: (name: string) => number;
 }
 
-/** Reads a file's header and checks the columns we depend on. Undefined if an optional file is absent. */
-function table(files: Map<string, string>, name: string, required: string[]): Table | undefined {
-  const text = files.get(`${name}.txt`);
-  if (text === undefined) return undefined;
-  const records = csvRecords(text);
-  const header = (records.next().value as string[] | undefined)?.map((h) => h.trim()) ?? [];
-  for (const c of required) if (!header.includes(c)) throw broken(`${name}.txt has no "${c}" column`);
-  return { rows: records, col: (c) => header.indexOf(c) };
+function header(columns: string[] | undefined, name: string, required: string[]): (c: string) => number {
+  const names = columns?.map((h) => h.trim()) ?? [];
+  for (const c of required) if (!names.includes(c)) throw broken(`${name}.txt has no "${c}" column`);
+  return (c) => names.indexOf(c);
 }
 
-function mustTable(files: Map<string, string>, name: string, required: string[]): Table {
+/** Reads a file's header and checks the columns we depend on. Undefined if an optional file is absent. */
+function table(files: Files, name: string, required: string[]): Table | undefined {
+  const bytes = files.get(`${name}.txt`);
+  if (bytes === undefined) return undefined;
+  const records = csvRecords(decodeText(bytes));
+  return { rows: records, col: header(records.next().value as string[] | undefined, name, required) };
+}
+
+function mustTable(files: Files, name: string, required: string[]): Table {
   const t = table(files, name, required);
   if (!t) throw broken(`${name}.txt is missing`);
   return t;
+}
+
+/** A big file in pieces of whole lines, so that it is never one string. */
+function* textChunks(bytes: Uint8Array, size = 512 * 1024): Generator<string> {
+  for (let from = 0; from < bytes.length; ) {
+    let end = Math.min(from + size, bytes.length);
+    let quotes = 0;
+    for (let i = from; i < end; i++) if (bytes[i] === 34) quotes++;
+    // On to the end of the line, or past a quoted newline.
+    while (end < bytes.length && (bytes[end - 1] !== 10 || quotes % 2)) if (bytes[end++] === 34) quotes++;
+    yield decodeText(bytes.subarray(from, end));
+    from = end;
+  }
+}
+
+/** The first line of every file read, for the daily schema check. */
+function columnsOf(files: Files): Record<string, string> {
+  return Object.fromEntries(
+    [...files].map(([name, bytes]) => {
+      const end = bytes.indexOf(10);
+      return [name, decodeText(bytes.subarray(0, end < 0 ? bytes.length : end)).replace(/^\uFEFF/, "").trim()];
+    }),
+  );
 }
 
 const field = (row: string[], i: number) => (i < 0 ? "" : (row[i] ?? "").trim());
@@ -59,23 +88,46 @@ function parseGtfsDate(s: string): IsoDate | null {
   return !Number.isNaN(ms) && new Date(ms).toISOString().startsWith(iso) ? iso : null;
 }
 
+const wellFormed = (e: unknown) => (e instanceof UpstreamError ? e : broken("a file is not well-formed"));
+
 /** Parses and indexes one GTFS zip. Throws UpstreamError on anything that would make answers wrong. */
 export function parseFeed(zip: Uint8Array, maxUnzippedBytes = MAX_UNZIPPED_BYTES): Timetable {
-  const files = unzipText(zip, FILES, maxUnzippedBytes);
+  const steps = build(unzipBytes(zip, FILES, maxUnzippedBytes));
   try {
-    return build(files);
+    for (;;) {
+      const step = steps.next();
+      if (step.done) return step.value;
+    }
   } catch (e) {
-    if (e instanceof UpstreamError) throw e;
-    throw broken("a file is not well-formed");
+    throw wellFormed(e);
   }
 }
 
-function build(files: Map<string, string>): Timetable {
+/** As `parseFeed`, giving the event loop a turn between pieces: what a running server uses. */
+export async function parseFeedAsync(zip: Uint8Array, maxUnzippedBytes = MAX_UNZIPPED_BYTES): Promise<Timetable> {
+  const steps = build(await unzipBytesAsync(zip, FILES, maxUnzippedBytes));
+  try {
+    for (;;) {
+      const step = steps.next();
+      if (step.done) return step.value;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+  } catch (e) {
+    throw wellFormed(e);
+  }
+}
+
+/** Yields between pieces of work, so that the caller can pause there. */
+function* build(files: Files): Generator<void, Timetable> {
   const warnings: string[] = [];
+  const columns = columnsOf(files);
   const { stops, stopOf } = readStops(files);
   const { lines, lineOfRoute } = readLines(files);
-  const times = readStopTimes(files, stopOf);
-  const { patterns, serviceLines } = readTrips(files, times, lineOfRoute, stops, warnings);
+  const stopIds = [...stops.keys()];
+  const times = yield* readStopTimes(files, new Map(stopIds.map((id, i) => [id, i])), stopOf);
+  files.delete("stop_times.txt");
+  const { patterns, serviceLines } = yield* readTrips(files, times, stopIds, lineOfRoute, stops, warnings);
+  yield;
 
   const calendar = new ServiceCalendar(readCalendar(files), readExceptions(files), serviceLines);
   const info = readFeedInfo(files);
@@ -90,22 +142,17 @@ function build(files: Map<string, string>): Timetable {
   if (undefinedServices.length) warnings.push(`calendar_dates.txt names services that do not exist, ignored: ${undefinedServices.join(", ")}`);
   const never = calendar.neverRunServices();
   if (never.length) warnings.push(`services with trips but no calendar, never run: ${never.join(", ")}`);
-  const overrides = calendar.holidayOverrides(range.from, range.until);
-  for (const serviceId of [...new Set(overrides.map((o) => o.serviceId))].sort()) {
-    const dates = overrides.filter((o) => o.serviceId === serviceId).map((o) => o.date);
-    warnings.push(
-      `service ${serviceId} (line ${[...serviceLines.get(serviceId)!].sort().join(", ")}) is ignored on ${dates.join(", ")}: ` +
-        "the feed runs the Sunday timetable on these weekdays but does not remove it, and it never runs on Sundays",
-    );
-  }
 
+  const fares = readFares(files, warnings);
+  const transfers = readTransfers(files, stopOf);
+  yield;
   return new Timetable({
     stops: [...stops.values()],
     lines,
     patterns,
-    fares: readFares(files, warnings),
-    transfers: readTransfers(files, stopOf),
-    shapes: readShapes(files),
+    fares,
+    transfers,
+    columns,
     calendar,
     validFrom: range.from,
     validUntil: range.until,
@@ -114,7 +161,7 @@ function build(files: Map<string, string>): Timetable {
   });
 }
 
-function readStops(files: Map<string, string>): { stops: Map<string, Stop>; stopOf: Map<string, string> } {
+function readStops(files: Files): { stops: Map<string, Stop>; stopOf: Map<string, string> } {
   const t = mustTable(files, "stops", ["stop_id", "stop_name", "stop_lat", "stop_lon"]);
   const [id, name, lat, lon, zone, type, parent] = ["stop_id", "stop_name", "stop_lat", "stop_lon", "zone_id", "location_type", "parent_stop"].map(t.col) as number[];
   const stops = new Map<string, Stop>();
@@ -138,10 +185,10 @@ function readStops(files: Map<string, string>): { stops: Map<string, Stop>; stop
   return { stops, stopOf };
 }
 
-function readLines(files: Map<string, string>): { lines: Line[]; lineOfRoute: Map<string, string> } {
+function readLines(files: Files): { lines: Line[]; lineOfRoute: Map<string, string> } {
   const t = mustTable(files, "routes", ["route_id", "route_short_name"]);
-  const [id, short, color, text] = ["route_id", "route_short_name", "route_color", "route_text_color"].map(t.col) as number[];
-  const byId = new Map<string, { id: string; routeIds: string[]; color: string | null; textColor: string | null }>();
+  const [id, short, color, text, long] = ["route_id", "route_short_name", "route_color", "route_text_color", "route_long_name"].map(t.col) as number[];
+  const byId = new Map<string, { id: string; routeIds: string[]; color: string | null; textColor: string | null; longName: string | null }>();
   const lineOfRoute = new Map<string, string>();
   const hex = (s: string) => (/^[0-9a-f]{6}$/i.test(s) ? `#${s.toUpperCase()}` : null);
   for (const row of t.rows) {
@@ -150,88 +197,164 @@ function readLines(files: Map<string, string>): { lines: Line[]; lineOfRoute: Ma
     const lineId = own(field(row, short!)) || routeId;
     lineOfRoute.set(routeId, lineId);
     let line = byId.get(lineId);
-    if (!line) byId.set(lineId, (line = { id: lineId, routeIds: [], color: hex(field(row, color!)), textColor: hex(field(row, text!)) }));
+    if (!line) byId.set(lineId, (line = { id: lineId, routeIds: [], color: hex(field(row, color!)), textColor: hex(field(row, text!)), longName: own(field(row, long!)) || null }));
     line.routeIds.push(routeId);
   }
   for (const l of byId.values()) l.routeIds.sort(cmp);
   return { lines: [...byId.values()], lineOfRoute };
 }
 
-interface Stops {
-  seq: number[];
-  stop: string[];
-  arr: number[];
-  dep: number[];
-  bad: boolean;
-}
-
-function readStopTimes(files: Map<string, string>, stopOf: Map<string, string>): Map<string, Stops> {
-  const t = mustTable(files, "stop_times", ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"]);
-  const [trip, arr, dep, stop, seq] = ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"].map(t.col) as number[];
-  const out = new Map<string, Stops>();
-  for (const row of t.rows) {
-    const tripId = field(row, trip!);
-    let s = out.get(tripId);
-    if (!s) out.set(own(tripId), (s = { seq: [], stop: [], arr: [], dep: [], bad: false }));
-    const a = parseGtfsTime(field(row, arr!) || field(row, dep!));
-    const d = parseGtfsTime(field(row, dep!) || field(row, arr!));
-    const stopId = stopOf.get(field(row, stop!));
-    const n = Number(field(row, seq!) || NaN);
-    if (a === null || d === null || stopId === undefined || !Number.isInteger(n)) {
-      s.bad = true;
-      continue;
+/** An Int32 column that grows. */
+class Column {
+  data = new Int32Array(1 << 16);
+  length = 0;
+  push(v: number): void {
+    if (this.length === this.data.length) {
+      const next = new Int32Array(this.length * 2);
+      next.set(this.data);
+      this.data = next;
     }
-    s.seq.push(n);
-    s.stop.push(stopId);
-    s.arr.push(a);
-    s.dep.push(d);
+    this.data[this.length++] = v;
   }
-  return out;
 }
 
-function readTrips(
-  files: Map<string, string>,
-  times: Map<string, Stops>,
+/** stop_times.txt as columns: the rows of trip n are `order[start[n]..start[n + 1]]`, in file order. */
+interface StopTimes {
+  trips: Map<string, number>;
+  bad: Set<number>;
+  start: Int32Array;
+  order: Int32Array;
+  seq: Int32Array;
+  stop: Int32Array;
+  arr: Int32Array;
+  dep: Int32Array;
+  /** shape_dist_traveled in tenths of a metre; -1 if absent. */
+  dist: Int32Array;
+}
+
+function* readStopTimes(files: Files, stopIndex: Map<string, number>, stopOf: Map<string, string>): Generator<void, StopTimes> {
+  const bytes = files.get("stop_times.txt");
+  if (!bytes) throw broken("stop_times.txt is missing");
+  const trips = new Map<string, number>();
+  const bad = new Set<number>();
+  const [of, seq, stop, arr, dep, dist] = [new Column(), new Column(), new Column(), new Column(), new Column(), new Column()];
+  let cols: number[] | undefined;
+  // Rows of a trip are usually together: remember the last one.
+  let lastId: string | undefined;
+  let last = 0;
+  for (const chunk of textChunks(bytes)) {
+    for (const row of csvRecords(chunk)) {
+      if (!cols) {
+        const col = header(row, "stop_times", ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence"]);
+        cols = ["trip_id", "arrival_time", "departure_time", "stop_id", "stop_sequence", "shape_dist_traveled"].map(col);
+        continue;
+      }
+      const tripId = field(row, cols[0]!);
+      if (tripId !== lastId) {
+        let n = trips.get(tripId);
+        if (n === undefined) trips.set(own(tripId), (n = trips.size));
+        lastId = tripId;
+        last = n;
+      }
+      const a = parseGtfsTime(field(row, cols[1]!) || field(row, cols[2]!));
+      const d = parseGtfsTime(field(row, cols[2]!) || field(row, cols[1]!));
+      const s = stopIndex.get(stopOf.get(field(row, cols[3]!)) ?? "");
+      const n = Number(field(row, cols[4]!) || NaN);
+      if (a === null || d === null || s === undefined || !Number.isInteger(n)) {
+        bad.add(last);
+        continue;
+      }
+      const m = field(row, cols[5]!);
+      of.push(last);
+      seq.push(n);
+      stop.push(s);
+      arr.push(a);
+      dep.push(d);
+      dist.push(m && Number.isFinite(Number(m)) ? Math.round(Number(m) * 10) : -1);
+    }
+    yield;
+  }
+  if (!cols) throw broken("stop_times.txt is empty");
+  // A counting sort by trip.
+  const start = new Int32Array(trips.size + 1);
+  for (let i = 0; i < of.length; i++) start[of.data[i]! + 1]!++;
+  for (let i = 1; i < start.length; i++) start[i]! += start[i - 1]!;
+  const next = start.slice();
+  const order = new Int32Array(of.length);
+  for (let i = 0; i < of.length; i++) order[next[of.data[i]!]!++] = i;
+  return { trips, bad, start, order, seq: seq.data, stop: stop.data, arr: arr.data, dep: dep.data, dist: dist.data };
+}
+
+function* readTrips(
+  files: Files,
+  times: StopTimes,
+  allStops: string[],
   lineOfRoute: Map<string, string>,
   stops: Map<string, Stop>,
   warnings: string[],
-): { patterns: Pattern[]; serviceLines: Map<string, Set<string>> } {
+): Generator<void, { patterns: Pattern[]; serviceLines: Map<string, Set<string>> }> {
   const t = mustTable(files, "trips", ["trip_id", "route_id", "service_id"]);
   const [id, route, service, headsign, direction, shape, wheel] = ["trip_id", "route_id", "service_id", "trip_headsign", "direction_id", "shape_id", "wheelchair_accessible"].map(
     t.col,
   ) as number[];
   const strings = new Map<string, string>();
   const intern = (s: string) => strings.get(s) ?? (strings.set((s = own(s)), s), s);
-  const groups = new Map<string, { lineId: string; direction: 0 | 1; stopIds: string[]; trips: Trip[] }>();
+  type Group = { lineId: string; direction: 0 | 1; stopIds: string[]; sequences: number[]; distances: (number | null)[]; trips: Trip[] };
+  const groups = new Map<string, Group>();
   const serviceLines = new Map<string, Set<string>>();
   const seen = new Set<string>();
+  // Every trip's times are a view into one array.
+  const pool = new Int32Array(times.order.length);
+  let used = 0;
   let total = 0;
   let bad = 0;
 
   for (const row of t.rows) {
-    total++;
+    if (++total % 2000 === 0) yield;
     const tripId = field(row, id!);
     const routeId = field(row, route!);
     const serviceId = field(row, service!);
     const lineId = lineOfRoute.get(routeId);
-    const st = times.get(tripId);
-    if (!tripId || !serviceId || lineId === undefined || seen.has(tripId) || !st || st.bad || st.seq.length < 2) {
+    const n = times.trips.get(tripId);
+    const from = n === undefined ? 0 : times.start[n]!;
+    const length = n === undefined ? 0 : times.start[n + 1]! - from;
+    if (!tripId || !serviceId || lineId === undefined || seen.has(tripId) || n === undefined || times.bad.has(n) || length < 2) {
       bad++;
       continue;
     }
     seen.add(tripId);
-    const order = st.seq.map((_, i) => i).sort((a, b) => st.seq[a]! - st.seq[b]!);
-    const stopIds = order.map((i) => st.stop[i]!);
-    const arrivals = Int32Array.from(order, (i) => st.arr[i]!);
-    const departures = Int32Array.from(order, (i) => st.dep[i]!);
-    if (departures.some((d, i) => d < arrivals[i]! || (i > 0 && arrivals[i]! < departures[i - 1]!))) {
+    const rows = times.order.subarray(from, from + length);
+    for (let i = 1; i < length; i++) {
+      if (times.seq[rows[i]!]! < times.seq[rows[i - 1]!]!) {
+        rows.sort((a, b) => times.seq[a]! - times.seq[b]!);
+        break;
+      }
+    }
+    const arrivals = pool.subarray(used, used + length);
+    let dwells = false;
+    let backwards = false;
+    for (let i = 0; i < length; i++) {
+      const r = rows[i]!;
+      arrivals[i] = times.arr[r]!;
+      if (times.dep[r] !== times.arr[r]) dwells = true;
+      if (times.dep[r]! < times.arr[r]! || (i > 0 && times.arr[r]! < times.dep[rows[i - 1]!]!)) backwards = true;
+    }
+    if (backwards) {
       bad++;
       continue;
     }
+    used += length;
+    // Arrival equals departure almost everywhere: share the array then.
+    const departures = dwells ? Int32Array.from(rows, (r) => times.dep[r]!) : arrivals;
     const dir = field(row, direction!) === "1" ? 1 : 0;
-    const key = `${lineId}\n${dir}\n${stopIds.join(",")}`;
+    let key = `${lineId}\n${dir}\n`;
+    for (const r of rows) key += `${times.stop[r]},`;
     let g = groups.get(key);
-    if (!g) groups.set(key, (g = { lineId, direction: dir, stopIds, trips: [] }));
+    if (!g) {
+      const sequences = Array.from(rows, (r) => times.seq[r]!);
+      const distances = Array.from(rows, (r) => (times.dist[r]! < 0 ? null : times.dist[r]! / 10));
+      groups.set(key, (g = { lineId, direction: dir, stopIds: Array.from(rows, (r) => allStops[times.stop[r]!]!), sequences, distances, trips: [] }));
+    }
     const w = field(row, wheel!);
     g.trips.push({
       id: own(tripId),
@@ -240,13 +363,12 @@ function readTrips(
       patternId: "",
       direction: dir,
       serviceId: intern(serviceId),
-      headsign: intern(field(row, headsign!)) || stops.get(stopIds.at(-1)!)!.name,
+      headsign: intern(field(row, headsign!)) || stops.get(g.stopIds.at(-1)!)!.name,
       shapeId: intern(field(row, shape!)) || null,
       wheelchairAccessible: w === "1" ? true : w === "2" ? false : null,
       stopIds: g.stopIds,
       arrivals,
-      // arrival equals departure almost everywhere: share the array then.
-      departures: departures.every((d, i) => d === arrivals[i]) ? arrivals : departures,
+      departures,
     });
     let l = serviceLines.get(serviceId);
     if (!l) serviceLines.set(intern(serviceId), (l = new Set()));
@@ -272,7 +394,7 @@ function readTrips(
   return { patterns, serviceLines };
 }
 
-function readCalendar(files: Map<string, string>): CalendarRow[] {
+function readCalendar(files: Files): CalendarRow[] {
   const days = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
   if (!files.has("calendar.txt") && !files.has("calendar_dates.txt")) throw broken("both calendar.txt and calendar_dates.txt are missing");
   const t = table(files, "calendar", ["service_id", ...days, "start_date", "end_date"]);
@@ -289,7 +411,7 @@ function readCalendar(files: Map<string, string>): CalendarRow[] {
   return out;
 }
 
-function readExceptions(files: Map<string, string>): CalendarException[] {
+function readExceptions(files: Files): CalendarException[] {
   const t = table(files, "calendar_dates", ["service_id", "date", "exception_type"]);
   if (!t) return [];
   const [id, date, type] = ["service_id", "date", "exception_type"].map(t.col) as number[];
@@ -303,7 +425,7 @@ function readExceptions(files: Map<string, string>): CalendarException[] {
   return out;
 }
 
-function readFeedInfo(files: Map<string, string>): { start: IsoDate | null; end: IsoDate | null; version: string | null } {
+function readFeedInfo(files: Files): { start: IsoDate | null; end: IsoDate | null; version: string | null } {
   const t = table(files, "feed_info", []);
   const row = t && [...t.rows][0];
   if (!t || !row) return { start: null, end: null, version: null };
@@ -314,14 +436,11 @@ function readFeedInfo(files: Map<string, string>): { start: IsoDate | null; end:
   };
 }
 
-function readFares(files: Map<string, string>, warnings: string[]): Map<string, Fare[]> {
+function readFares(files: Files, warnings: string[]): Map<string, Fare[]> {
   const out = new Map<string, Fare[]>();
   const attrs = table(files, "fare_attributes", ["fare_id", "price", "currency_type"]);
   const rules = table(files, "fare_rules", ["fare_id"]);
-  if (!attrs || !rules) {
-    warnings.push("the feed has no fare tables");
-    return out;
-  }
+  if (!attrs || !rules) return out; // STCP publishes no fares
   const fares = new Map<string, Fare>();
   const [id, price, currency] = ["fare_id", "price", "currency_type"].map(attrs.col) as number[];
   for (const row of attrs.rows) {
@@ -349,7 +468,7 @@ function readFares(files: Map<string, string>, warnings: string[]): Map<string, 
   return out;
 }
 
-function readTransfers(files: Map<string, string>, stopOf: Map<string, string>): Transfer[] {
+function readTransfers(files: Files, stopOf: Map<string, string>): Transfer[] {
   const t = table(files, "transfers", ["from_stop_id", "to_stop_id"]);
   if (!t) return [];
   const [from, to, type, min] = ["from_stop_id", "to_stop_id", "transfer_type", "min_transfer_time"].map(t.col) as number[];
@@ -362,19 +481,4 @@ function readTransfers(files: Map<string, string>, stopOf: Map<string, string>):
     out.push({ fromStopId: a, toStopId: b, type: Number(field(row, type!) || 0), minSeconds: m ? Number(m) : null });
   }
   return out;
-}
-
-function readShapes(files: Map<string, string>): Map<string, [number, number][]> {
-  const t = table(files, "shapes", ["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"]);
-  const points = new Map<string, [number, number, number][]>();
-  if (t) {
-    const [id, lat, lon, seq] = ["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"].map(t.col) as number[];
-    for (const row of t.rows) {
-      const key = field(row, id!);
-      let list = points.get(key);
-      if (!list) points.set(own(key), (list = []));
-      list.push([Number(field(row, seq!)), Number(field(row, lat!)), Number(field(row, lon!))]);
-    }
-  }
-  return new Map([...points].map(([k, v]) => [k, v.sort((a, b) => a[0] - b[0]).map(([, y, x]) => [y, x] as [number, number])]));
 }

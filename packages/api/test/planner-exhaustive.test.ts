@@ -1,6 +1,8 @@
 /** The planner's Pareto set against an exhaustive search of small random networks (fixed seeds). */
 import { describe, expect, it } from "vitest";
+import { emptySnapshot, liveKey, type LiveRun } from "../src/services/live/types.js";
 import type { Network, Route, RTrip, Walk } from "../src/services/planner/network.js";
+import { withLive } from "../src/services/planner/overlay.js";
 import type { Endpoint, SearchOptions } from "../src/services/planner/raptor.js";
 import { search } from "../src/services/planner/search.js";
 
@@ -36,7 +38,7 @@ function network(rand: (n: number) => number): Network {
         at += 60 * (1 + rand(6));
         return x;
       });
-      const trip: RTrip = { id: `${l}-${t}`, line: `${l}`, headsign: "", serviceDate: "2026-12-21", arr: times, dep: times, uncertainFrom: times.length };
+      const trip: RTrip = { id: `${l}-${t}`, line: `${l}`, headsign: "", serviceDate: "2026-12-21", base: 0, arr: times, dep: times, uncertainFrom: times.length };
       routes.push({ stops, trips: [trip] });
     }
   }
@@ -56,13 +58,12 @@ function network(rand: (n: number) => number): Network {
     routes,
     stopRoutes,
     footpaths,
-    transferPoints: new Set([0, 1]),
   };
 }
 
 type Key = [leave: number, arrive: number, rides: number];
 
-/** Every journey of up to `maxRides` trains, then those no other beats. */
+/** Every journey of up to `maxRides` buses, then those no other beats. */
 function exhaustive(net: Network, origin: Endpoint, dest: Endpoint, maxRides: number): string[] {
   const all: Key[] = [];
   const ride = (stop: number, ready: number, leave: number | null, access: number, rides: number) => {
@@ -117,4 +118,126 @@ describe("Pareto set", () => {
     }
     expect(compared).toBeGreaterThan(1000);
   }, 30_000); // a second or two alone, much longer on a busy machine
+});
+
+/** A trip as the rules say it runs, worked out apart from the overlay: where it may be boarded and when it calls. */
+interface Expected {
+  stops: number[];
+  times: number[];
+  boardFrom: number;
+}
+
+const NOW_S = 100_000;
+
+/** Random trips, some with a bus on them (early, late or too old to estimate), some not seen, plus live-only buses. */
+function liveCase(rand: (n: number) => number) {
+  const routes: Route[] = [];
+  const expected: Expected[] = [];
+  const byTrip = new Map<string, LiveRun>();
+  const runs: LiveRun[] = [];
+  const drop = rand(2) === 0;
+  const stops = Array.from({ length: STOPS }, (_, i) => ({ id: `${i}`, name: `${i}`, lat: 0, lon: 0, zone: null }));
+
+  const run = (path: number[], planned: number[], match: "trip-id" | "profile", id: string) => {
+    // Where the bus is by the clock, give or take a stop.
+    const due = planned.findIndex((t) => t >= NOW_S);
+    const next = Math.max(0, Math.min(path.length - 1, (due < 0 ? path.length - 1 : due) + rand(3) - 1));
+    const stale = rand(5) === 0;
+    const delay = 60 * (rand(24) - 3);
+    const times = planned.map((t, p) => (p >= next && !stale ? t + delay : t));
+    expected.push({ stops: path, times, boardFrom: next });
+    return {
+      fix: { tripId: id, fixAt: NOW_S * 1000 },
+      match,
+      serviceDate: "2026-12-21",
+      reference: { stopIds: path.map(String), lineId: "x", headsign: "" },
+      nextIndex: next,
+      etas: times.map((t, p) => (p >= next && !stale ? t * 1000 : null)),
+      scheduled: planned.map((t) => t * 1000),
+    } as unknown as LiveRun;
+  };
+  const path = () => {
+    const out: number[] = [];
+    const length = 3 + rand(4);
+    while (out.length < length) {
+      const s = rand(STOPS);
+      if (!out.includes(s)) out.push(s);
+    }
+    return out;
+  };
+
+  for (let l = 0; l < 4; l++) {
+    const way = path();
+    const hops = way.map((_, i) => (i ? 60 * (1 + rand(6)) : 0));
+    let start = NOW_S - 1800 + 60 * rand(10);
+    const trips: RTrip[] = [];
+    for (let n = 0; n < 6; n++, start += 60 * (3 + rand(20))) {
+      let at = start;
+      const times = hops.map((h) => (at += h));
+      const id = `${l}-${n}`;
+      trips.push({ id, line: `${l}`, headsign: "", serviceDate: "2026-12-21", base: 0, arr: times, dep: times, uncertainFrom: times.length });
+      if (rand(2) === 0) byTrip.set(liveKey("2026-12-21", id), run(way, times, "trip-id", id));
+      else if (!(drop && times[0]! < NOW_S - 600 && times.at(-1)! > NOW_S)) expected.push({ stops: way, times, boardFrom: 0 });
+    }
+    routes.push({ stops: way, trips });
+  }
+  for (let n = 0; n < 3; n++) {
+    const way = path();
+    let at = NOW_S - 600 + 60 * rand(30);
+    const times = way.map(() => (at += 60 * (1 + rand(5))));
+    runs.push(run(way, times, "profile", `only-${n}`));
+  }
+
+  const stopRoutes: [number, number][][] = Array.from({ length: STOPS }, () => []);
+  routes.forEach((r, ri) => r.stops.forEach((s, pos) => stopRoutes[s]!.push([ri, pos])));
+  const net: Network = { stops, stopIndex: new Map(stops.map((s, i) => [s.id, i])), routes, stopRoutes, footpaths: Array.from({ length: STOPS }, () => []) };
+  const status = { ...emptySnapshot(NOW_S * 1000).status, available: true };
+  const snap = { ...emptySnapshot(NOW_S * 1000), status, runs, byTrip, matchesTimetable: drop ? false : null };
+  return { net, snap, expected };
+}
+
+function exhaustiveLive(expected: Expected[], origin: number, dest: number, maxRides: number, until: number): string[] {
+  const all: Key[] = [];
+  const ride = (stop: number, ready: number, leave: number | null, rides: number) => {
+    for (const trip of expected) {
+      for (let pos = trip.boardFrom; pos < trip.stops.length - 1; pos++) {
+        const dep = trip.times[pos]!;
+        if (trip.stops[pos] !== stop || dep < ready || (leave !== null && dep > ready + OPTIONS.maxChangeWaitSeconds)) continue;
+        for (let p = pos + 1; p < trip.stops.length; p++) {
+          const arr = trip.times[p]!;
+          if (trip.stops[p] === dest) all.push([leave ?? dep, arr, rides + 1]);
+          if (rides + 1 < maxRides) ride(trip.stops[p]!, arr + OPTIONS.minChangeSeconds, leave ?? dep, rides + 1);
+        }
+      }
+    }
+  };
+  ride(origin, NOW_S, null, 0);
+  const uniq = [...new Map(all.map((k) => [k.join(), k])).values()];
+  return uniq
+    .filter((a) => !uniq.some((b) => b !== a && b[0] >= a[0] && b[1] <= a[1] && b[2] <= a[2]))
+    .filter((a) => a[0] <= until)
+    .sort((a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2])
+    .map((k) => k.join());
+}
+
+describe("Pareto set with buses on the road", () => {
+  it("is the exhaustive one over the trips as the rules say they run", () => {
+    let compared = 0;
+    for (let seed = 1; seed <= 400; seed++) {
+      const rand = random(seed);
+      const { net, snap, expected } = liveCase(rand);
+      const overlaid = withLive(net, snap, NOW_S).net;
+      const [origin, dest] = [rand(STOPS), rand(STOPS)];
+      if (origin === dest) continue;
+      const maxRides = 1 + rand(3);
+      const until = NOW_S + 7200;
+      const got = search(overlaid, new Map([[origin, [0, 0]]]), [new Map([[dest, [0, 0]]])], { from: NOW_S, until, maxRides, limit: 1000 }, OPTIONS)[0]!;
+      const want = exhaustiveLive(expected, origin, dest, maxRides, until);
+      expect(got.map((x) => `${x.leave},${x.arrive},${x.rides}`), `seed ${seed}`).toEqual(want);
+      compared += want.length;
+      // The network the overlay started from is untouched.
+      expect(net.routes.every((r) => r.trips.length === 6)).toBe(true);
+    }
+    expect(compared).toBeGreaterThan(300);
+  }, 30_000);
 });

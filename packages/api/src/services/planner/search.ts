@@ -1,10 +1,10 @@
 import { cmp } from "../../lib/text.js";
-import type { Network } from "./network.js";
+import { arrAt, depAt, type Network } from "./network.js";
 import { type Endpoint, type Journey, raptor, type Ride, type SearchOptions } from "./raptor.js";
 
 /** From repeated RAPTOR searches to the options shown: a Pareto set with a fixed choice between equal journeys. */
 
-/** A journey as ranked: when one leaves and arrives, with how many trains. */
+/** A journey as ranked: when one leaves and arrives, with how many buses. */
 export interface Option {
   journey: Journey;
   /** When the journey as searched leaves: what the next search starts after. `leave` may be a little earlier. */
@@ -12,25 +12,24 @@ export interface Option {
   leave: number;
   arrive: number;
   rides: number;
-  /** Metres walked, and how many changes are at a stop the feed names for changing. */
+  /** Metres walked. */
   walkM: number;
-  atTransferPoints: number;
   signature: string;
 }
 
-/** When one must leave the origin: first train departure minus the walk to it. */
+/** When one must leave the origin: first bus departure minus the walk to it. */
 export function leaveOf(net: Network, j: Journey): number {
   const first = j.rides[0]!;
-  return net.routes[first.route]!.trips[first.trip]!.dep[first.boardPos]! - j.accessS;
+  return depAt(net.routes[first.route]!.trips[first.trip]!, first.boardPos) - j.accessS;
 }
 
 /** Stops with no more than this much less waiting than the best one count as equally good places to change. */
 const SLACK_TOLERANCE_S = 60;
 
 /**
- * Where to change between two trains that share several stops (the trunk many lines use): where there is most time
- * to do it, which avoids riding past a branch and back; among equals, a stop the feed names for changing, then the
- * first one along the first train. Never a walk when a shared stop works. The trains, and so the times, stay.
+ * Where to change between two buses that share several stops (a corridor many lines use): where there is most time
+ * to do it, which also avoids riding past where they part and back; among equals, the first one along the first bus.
+ * Never a walk when a shared stop works. The buses, and so the times, stay.
  */
 export function chooseChanges(net: Network, j: Journey, o: SearchOptions): Journey {
   const rides: Ride[] = j.rides.map((r) => ({ ...r }));
@@ -41,20 +40,20 @@ export function chooseChanges(net: Network, j: Journey, o: SearchOptions): Journ
     const rb = net.routes[b.route]!;
     const ta = ra.trips[a.trip]!;
     const tb = rb.trips[b.trip]!;
-    const found: { p: number; q: number; slack: number; named: boolean }[] = [];
+    const found: { p: number; q: number; slack: number }[] = [];
     for (let p = a.boardPos + 1; p < ra.stops.length; p++) {
       const s = ra.stops[p]!;
       for (let q = 0; q < b.alightPos; q++) {
         if (rb.stops[q] !== s) continue;
-        const slack = tb.dep[q]! - ta.arr[p]!;
-        if (slack >= o.minChangeSeconds && slack <= o.maxChangeWaitSeconds) found.push({ p, q, slack, named: net.transferPoints.has(s) });
+        const slack = depAt(tb, q) - arrAt(ta, p);
+        if (slack >= o.minChangeSeconds && slack <= o.maxChangeWaitSeconds) found.push({ p, q, slack });
       }
     }
     if (!found.length) continue; // a walking change
     const most = Math.max(...found.map((f) => f.slack));
     const best = found
       .filter((f) => f.slack >= most - SLACK_TOLERANCE_S)
-      .sort((x, y) => Number(y.named) - Number(x.named) || x.p - y.p || x.q - y.q)[0]!;
+      .sort((x, y) => x.p - y.p || x.q - y.q)[0]!;
     a.alightPos = best.p;
     b.boardPos = best.q;
   }
@@ -62,7 +61,7 @@ export function chooseChanges(net: Network, j: Journey, o: SearchOptions): Journ
 }
 
 /**
- * At an end that is a point rather than a stop, one should not walk further to save a trivial time when the train
+ * At an end that is a point rather than a stop, one should not walk further to save a trivial time when the bus
  * one is already on goes closer.
  */
 export interface CloserRule {
@@ -73,7 +72,7 @@ export interface CloserRule {
 }
 
 /**
- * Board the first train, and leave the last one, at the stop of that same train with the shortest walk, within the
+ * Board the first bus, and leave the last one, at the stop of that same bus with the shortest walk, within the
  * rule's tolerance of the journey as searched. `origin` and `dest` are given only for ends the rule applies to.
  * Nobody is asked to leave before `notBefore`. Among equal walks: the latest to leave, the earliest to arrive.
  */
@@ -89,7 +88,7 @@ export function walkLess(net: Network, j: Journey, origin: Endpoint | null, dest
     for (let q = 0; q < first.alightPos; q++) {
       const walk = origin.get(route.stops[q]!);
       if (!walk || walk[1] > j.accessM - rule.minSavedM) continue;
-      const leave = trip.dep[q]! - walk[0];
+      const leave = depAt(trip, q) - walk[0];
       if (leave >= earliest && (!best || walk[1] < best.walkM || (walk[1] === best.walkM && leave > best.leave))) {
         best = { q, walkS: walk[0], walkM: walk[1], leave };
       }
@@ -108,7 +107,7 @@ export function walkLess(net: Network, j: Journey, origin: Endpoint | null, dest
     for (let p = last.alightPos + 1; p < route.stops.length; p++) {
       const walk = dest.get(route.stops[p]!);
       if (!walk || walk[1] > j.egressM - rule.minSavedM) continue;
-      const arrival = trip.arr[p]! + walk[0];
+      const arrival = arrAt(trip, p) + walk[0];
       if (arrival <= j.arrival + rule.toleranceSeconds && (!best || walk[1] < best.walkM)) best = { p, walkS: walk[0], walkM: walk[1], arrival };
     }
     if (best) {
@@ -121,18 +120,16 @@ export function walkLess(net: Network, j: Journey, origin: Endpoint | null, dest
   return out;
 }
 
-function toOption(net: Network, raw: Journey, o: SearchOptions, adjust: (j: Journey) => Journey): Option {
+export function toOption(net: Network, raw: Journey, o: SearchOptions, adjust: (j: Journey) => Journey): Option {
   const changed = chooseChanges(net, raw, o);
   const journey = adjust(changed);
   let walkM = journey.accessM + journey.egressM;
-  let atTransferPoints = 0;
   journey.rides.forEach((ride, i) => {
     const next = journey.rides[i + 1];
     if (!next) return;
     const off = net.routes[ride.route]!.stops[ride.alightPos]!;
     const on = net.routes[next.route]!.stops[next.boardPos]!;
     if (off !== on) walkM += net.footpaths[off]!.find((w) => w.to === on)!.metres;
-    else if (net.transferPoints.has(off)) atTransferPoints++;
   });
   return {
     journey,
@@ -141,7 +138,6 @@ function toOption(net: Network, raw: Journey, o: SearchOptions, adjust: (j: Jour
     arrive: journey.arrival,
     rides: journey.rides.length,
     walkM,
-    atTransferPoints,
     signature: journey.rides
       .map((r) => {
         const trip = net.routes[r.route]!.trips[r.trip]!;
@@ -151,8 +147,8 @@ function toOption(net: Network, raw: Journey, o: SearchOptions, adjust: (j: Jour
   };
 }
 
-/** Which of two options with the same times and number of trains to keep, and the order of the rest. */
-const preference = (a: Option, b: Option) => a.walkM - b.walkM || b.atTransferPoints - a.atTransferPoints || cmp(a.signature, b.signature);
+/** Which of two options with the same times and number of buses to keep, and the order of the rest. */
+const preference = (a: Option, b: Option) => a.walkM - b.walkM || cmp(a.signature, b.signature);
 
 export const byTime = (a: Option, b: Option) => a.leave - b.leave || a.arrive - b.arrive || a.rides - b.rides || preference(a, b);
 
@@ -176,6 +172,9 @@ export interface Window {
   maxRides: number;
   limit: number;
 }
+
+/** How much later to look again when a search finds nothing. */
+const RETRY_S = 15 * 60;
 
 /** Longest run of searches for one request; far more departure times than a window holds. */
 const MAX_SEARCHES = 400;
@@ -214,8 +213,9 @@ export function search(
         next = Math.min(next, x.searchedLeave);
       }
     });
-    // Nothing reached anywhere: try after the next train one could take from the origin.
-    if (next === Infinity) next = nextDeparture(net, origin, start);
+    // Nothing reached anywhere: what a later start reaches and this one did not is only what the limit on waiting at
+    // a change cut off, so look again a while later rather than at every departure.
+    if (next === Infinity) next = Math.max(nextDeparture(net, origin, start), start + RETRY_S - 1);
     if (next === Infinity) break;
     start = Math.max(next, start) + 1;
 
@@ -224,7 +224,7 @@ export function search(
       const set = pareto(found[i]!).filter((x) => x.leave <= w.until);
       results[i] = set.slice(0, w.limit);
       const last = results[i]![w.limit - 1];
-      // Final when no later search can reach as early with as few trains, nor add an option before the last one.
+      // Final when no later search can reach as early with as few buses, nor add an option before the last one.
       const settled = (x: Option) => !batch[k]!.some((j) => j.rides.length <= x.rides && j.arrival <= x.arrive);
       if (last && last.leave < start - earlier && results[i]!.every(settled)) active.delete(i);
     });
@@ -238,8 +238,8 @@ function nextDeparture(net: Network, origin: Endpoint, after: number): number {
     for (const [r, pos] of net.stopRoutes[s]!) {
       const route = net.routes[r]!;
       if (pos === route.stops.length - 1) continue;
-      const trip = route.trips.find((t) => t.dep[pos]! - walkS >= after);
-      if (trip) best = Math.min(best, trip.dep[pos]! - walkS);
+      const trip = route.trips.find((t) => depAt(t, pos) - walkS >= after);
+      if (trip) best = Math.min(best, depAt(trip, pos) - walkS);
     }
   }
   return best;

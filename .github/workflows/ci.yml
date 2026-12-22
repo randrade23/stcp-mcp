@@ -61,7 +61,7 @@ jobs:
           # Locked down as in docker-compose.yml.
           lock="--read-only --cap-drop ALL --security-opt no-new-privileges"
           docker run -d --name api --network stcp $lock -v feeds:/data -e STCP_DATA_DIR=/data \
-            -e STCP_FEED_WARMUP=0 stcp-mcp-api:ci
+            -e STCP_FEED_WARMUP=0 -e STCP_LIVE=0 stcp-mcp-api:ci
           docker run -d --name server --network stcp $lock -e STCP_API_URL=http://api:8790 -p 127.0.0.1:8795:8795 \
             stcp-mcp-server:ci
           for i in $(seq 1 30); do

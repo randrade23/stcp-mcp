@@ -1,5 +1,5 @@
 import { cmp, normalize } from "../../lib/text.js";
-import { isRemoved } from "../notices.js";
+import { haversineMeters } from "../../lib/geo.js";
 import type { ServiceCalendar } from "./calendar.js";
 import type { Call, Fare, IsoDate, Line, Pattern, Stop, Transfer, Trip } from "./types.js";
 
@@ -10,7 +10,8 @@ export interface TimetableData {
   /** (origin zone, destination zone) -> fares, keyed by `fareKey`. */
   fares: Map<string, Fare[]>;
   transfers: Transfer[];
-  shapes: Map<string, readonly (readonly [number, number])[]>;
+  /** file name -> its header line, for the daily schema check. */
+  columns?: Readonly<Record<string, string>>;
   calendar: ServiceCalendar;
   validFrom: IsoDate;
   validUntil: IsoDate;
@@ -40,14 +41,18 @@ export class Timetable {
   /** Sorted by line, direction, first departure, id. */
   readonly trips: readonly Trip[];
   readonly transfers: readonly Transfer[];
-  /** shape_id -> [lat, lon] points in order; empty if the feed has no shapes. */
-  readonly shapes: ReadonlyMap<string, readonly (readonly [number, number])[]>;
+  readonly columns: Readonly<Record<string, string>>;
 
   private readonly stopById = new Map<string, Stop>();
   private readonly lineByKey = new Map<string, Line>();
   private readonly patternById = new Map<string, Pattern>();
   private readonly tripById = new Map<string, Trip>();
+  /** stop -> where patterns call there. The calls themselves are built per stop when asked: 660k objects otherwise. */
+  private readonly patternCalls = new Map<string, { pattern: Pattern; index: number }[]>();
   private readonly calls = new Map<string, Call[]>();
+  private readonly stopKey = new Map<string, string>();
+  private tokens?: Map<string, Trip[]>;
+  private spots?: Map<string, string[]>;
   private readonly fareTable: Map<string, Fare[]>;
   private readonly calendar: ServiceCalendar;
   private readonly servicesByDate = new Map<IsoDate, ReadonlySet<string>>();
@@ -59,7 +64,7 @@ export class Timetable {
     this.warnings = d.warnings;
     this.calendar = d.calendar;
     this.fareTable = d.fares;
-    this.shapes = d.shapes;
+    this.columns = d.columns ?? {};
     this.stops = [...d.stops].sort((a, b) => cmp(normalize(a.name), normalize(b.name)) || cmp(a.id, b.id));
     this.lines = [...d.lines].sort((a, b) => cmp(a.id, b.id));
     const n = (p: Pattern) => Number(p.id.slice(p.id.lastIndexOf(":") + 1));
@@ -69,36 +74,30 @@ export class Timetable {
       .sort((a, b) => cmp(a.lineId, b.lineId) || a.direction - b.direction || a.departures[0]! - b.departures[0]! || cmp(a.id, b.id));
     this.transfers = [...d.transfers].sort((a, b) => cmp(a.fromStopId, b.fromStopId) || cmp(a.toStopId, b.toStopId) || a.type - b.type);
 
-    for (const s of this.stops) this.stopById.set(s.id, s);
+    for (const s of this.stops) {
+      this.stopById.set(s.id, s);
+      this.stopKey.set(s.id.toLowerCase(), s.id);
+    }
     // Line ids win over route ids, whatever order they are added in.
     for (const l of this.lines) for (const r of l.routeIds) this.lineByKey.set(r.toLowerCase(), l);
     for (const l of this.lines) this.lineByKey.set(l.id.toLowerCase(), l);
-    for (const p of this.patterns) this.patternById.set(p.id, p);
-    for (const t of this.trips) {
-      this.tripById.set(t.id, t);
-      t.stopIds.forEach((id, index) => {
-        let list = this.calls.get(id);
-        if (!list) this.calls.set(id, (list = []));
-        list.push({ trip: t, index });
+    for (const p of this.patterns) {
+      this.patternById.set(p.id, p);
+      p.stopIds.forEach((id, index) => {
+        let list = this.patternCalls.get(id);
+        if (!list) this.patternCalls.set(id, (list = []));
+        list.push({ pattern: p, index });
       });
     }
-    for (const list of this.calls.values()) {
-      list.sort(
-        (a, b) =>
-          a.trip.departures[a.index]! - b.trip.departures[b.index]! ||
-          cmp(a.trip.lineId, b.trip.lineId) ||
-          a.trip.direction - b.trip.direction ||
-          cmp(a.trip.id, b.trip.id) ||
-          a.index - b.index,
-      );
-    }
+    for (const t of this.trips) this.tripById.set(t.id, t);
   }
 
+  /** By stop id, case-insensitive. */
   stop(id: string): Stop | undefined {
-    return this.stopById.get(id);
+    return this.stopById.get(id) ?? this.stopById.get(this.stopKey.get(id.toLowerCase()) ?? "");
   }
 
-  /** By line id ("Bx") or route_id ("Bexp"), case-insensitive. */
+  /** By line id ("ZC") or route_id ("107"), case-insensitive. */
   line(idOrRouteId: string): Line | undefined {
     return this.lineByKey.get(idOrRouteId.toLowerCase());
   }
@@ -111,9 +110,65 @@ export class Timetable {
     return this.tripById.get(id);
   }
 
+  /** Trips whose id starts with this pattern token (the part before the first "|", e.g. "703_0_2"), in `trips` order. */
+  tripsByToken(token: string): readonly Trip[] {
+    if (!this.tokens) {
+      this.tokens = new Map();
+      for (const t of this.trips) {
+        const key = t.id.split("|", 1)[0]!;
+        const list = this.tokens.get(key);
+        if (list) list.push(t);
+        else this.tokens.set(key, [t]);
+      }
+    }
+    return this.tokens.get(token) ?? [];
+  }
+
+  /** Other stop ids within 15 m of this one (several ids can stand on one pole), sorted. */
+  sameSpot(stopId: string): readonly string[] {
+    const stop = this.stop(stopId);
+    if (!stop) return [];
+    if (!this.spots) {
+      this.spots = new Map();
+      // Sorted by latitude, only neighbours within 15 m of latitude need comparing.
+      const byLat = [...this.stops].sort((a, b) => a.lat - b.lat || cmp(a.id, b.id));
+      const add = (a: string, b: string) => (this.spots!.get(a) ?? this.spots!.set(a, []).get(a)!).push(b);
+      byLat.forEach((a, i) => {
+        for (let j = i + 1; j < byLat.length && byLat[j]!.lat - a.lat < 0.00015; j++) {
+          const b = byLat[j]!;
+          if (haversineMeters(a.lat, a.lon, b.lat, b.lon) > 15) continue;
+          add(a.id, b.id);
+          add(b.id, a.id);
+        }
+      });
+      for (const list of this.spots.values()) list.sort(cmp);
+    }
+    return this.spots.get(stop.id) ?? [];
+  }
+
+  /** Where patterns call at a stop. */
+  patternsAt(stopId: string): readonly { pattern: Pattern; index: number }[] {
+    return this.patternCalls.get(this.stop(stopId)?.id ?? stopId) ?? [];
+  }
+
   /** Every trip's call at a stop (all services), sorted by departure, line, direction, trip id. */
   callsAt(stopId: string): readonly Call[] {
-    return this.calls.get(stopId) ?? [];
+    const id = this.stop(stopId)?.id ?? stopId;
+    let list = this.calls.get(id);
+    if (list) return list;
+    list = [];
+    for (const { pattern, index } of this.patternCalls.get(id) ?? []) for (const trip of pattern.trips) list.push({ trip, index });
+    list.sort(
+      (a, b) =>
+        a.trip.departures[a.index]! - b.trip.departures[b.index]! ||
+        cmp(a.trip.lineId, b.trip.lineId) ||
+        a.trip.direction - b.trip.direction ||
+        cmp(a.trip.id, b.trip.id) ||
+        a.index - b.index,
+    );
+    if (this.calls.size >= 256) this.calls.delete(this.calls.keys().next().value!);
+    this.calls.set(id, list);
+    return list;
   }
 
   /**
@@ -129,23 +184,20 @@ export class Timetable {
     return date >= this.validFrom && date <= this.validUntil;
   }
 
-  /** Service ids running on a date (with the holiday rule applied, see calendar.ts); empty outside the range. */
+  /** Service ids running on a date; empty outside the range. */
   servicesOn(date: IsoDate): ReadonlySet<string> {
     let s = this.servicesByDate.get(date);
     if (!s) {
-      s = this.covers(date) ? this.calendar.on(date).services : new Set();
+      s = this.covers(date) ? this.calendar.on(date) : new Set();
       if (this.servicesByDate.size >= 32) this.servicesByDate.delete(this.servicesByDate.keys().next().value!);
       this.servicesByDate.set(date, s);
     }
     return s;
   }
 
-  /**
-   * Whether a trip runs on a service date: its service does, and no service notice cancels it (see ../notices.ts).
-   * Ask this, never `servicesOn`, about a trip.
-   */
+  /** Whether a trip runs on a service date. Notices never remove one: they mark it uncertain (see ../notices.ts). */
   runsOn(trip: Trip, date: IsoDate): boolean {
-    return this.servicesOn(date).has(trip.serviceId) && !isRemoved(trip, date);
+    return this.servicesOn(date).has(trip.serviceId);
   }
 
   /** The trips of one service date, in `trips` order. */

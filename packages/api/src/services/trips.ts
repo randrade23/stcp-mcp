@@ -1,17 +1,15 @@
-/** One trip, stop by stop, by the timetable. There are no observed positions. */
+/** One trip, stop by stop: a published one, with its bus if one is on it, or a bus the timetable does not have. */
 import { notFound } from "../lib/errors.js";
-import { addDays, epochToLisbonIso, lisbonNow } from "../lib/time.js";
+import { addDays, lisbonNow, lisbonToEpoch, serviceDayStart } from "../lib/time.js";
+import { lineNameOf, liveAt, liveOnlyRuns, positionIn, realtimeFields, sequenceAt, timing } from "./departures.js";
 import { DAY_SECONDS, type FeedForDate, type FeedStore, type Trip } from "./feed/index.js";
-import { isRemoved, noticeField, noticesFor, uncertainFlag, uncertainFrom } from "./notices.js";
-import { departureInstant, feedIfPublished, feedRef, stopRef, TIMETABLE_ONLY } from "./schedule.js";
+import { type LiveData, liveKey, type LiveRun, type LiveSnapshot } from "./live/types.js";
+import { noticeField, noticesFor, uncertainFrom } from "./notices.js";
+import { feedIfPublished, stopRef, timetableRef } from "./schedule.js";
+import { describeVehicle } from "./vehicles.js";
 
 /** How far ahead TRIP_NOT_RUNNING looks for the next date. */
 const NEXT_SEARCH_DAYS = 60;
-
-interface Run {
-  day: FeedForDate;
-  trip: Trip;
-}
 
 async function find(feeds: FeedStore, tripId: string, date: string) {
   const day = await feedIfPublished(feeds, date);
@@ -19,85 +17,129 @@ async function find(feeds: FeedStore, tripId: string, date: string) {
   return { day, trip, run: day && trip && day.timetable.runsOn(trip, date) ? { day, trip } : null };
 }
 
-const stillRunning = ({ day, trip }: Run, now: number) => departureInstant(day.date, trip.arrivals.at(-1)!).at >= now;
-
-export async function tripDetail(feeds: FeedStore, tripId: string, date: string, opts: { now: number; dateGiven: boolean }) {
+export async function tripDetail(feeds: FeedStore, live: LiveData, tripId: string, date: string, opts: { now: number; dateGiven: boolean }) {
   const today = lisbonNow(opts.now).date;
+  const yesterday = addDays(date, -1);
   const asked = await find(feeds, tripId, date);
-  const before = await find(feeds, tripId, addDays(date, -1));
-  // Yesterday's run counts for `date` only if it crosses midnight; for today it must also not be over.
-  const spill = before.run && before.run.trip.arrivals.at(-1)! >= DAY_SECONDS && (date !== today || stillRunning(before.run, opts.now)) ? before.run : null;
+  const before = await find(feeds, tripId, yesterday);
+  // Live data is about today's buses, and last night's still on the road.
+  const snap = date === today || date === addDays(today, -1) ? await liveAt(live, opts.now) : null;
+
+  // Yesterday's run counts for `date` if it crosses midnight; for today it must also not be over, by the clock or by its bus.
+  const overMidnight = before.run && before.run.trip.arrivals.at(-1)! >= DAY_SECONDS;
+  const stillOut =
+    before.run &&
+    (serviceDayStart(yesterday) + before.run.trip.arrivals.at(-1)! * 1000 >= opts.now || snap?.byTrip.has(liveKey(yesterday, tripId)));
+  const spill = before.run && ((overMidnight && date !== today) || (date === today && overMidnight && stillOut)) ? before.run : null;
   const run = asked.run ?? spill;
 
-  if (!run) {
-    // Throws TIMETABLE_NOT_PUBLISHED for an uncovered date.
-    const day = asked.day ?? (await feeds.forDate(date));
-    if (!asked.trip) {
-      throw notFound("TRIP_NOT_FOUND", "No trip has this id in the timetable for this date. Trip ids change between timetable versions.", { tripId, date });
-    }
-    // Cancelled by a notice: the date's own run, or the after-midnight one of the day before.
-    const yesterday = addDays(date, -1);
-    const cancelled = [
-      ...(day.timetable.servicesOn(date).has(asked.trip.serviceId) && isRemoved(asked.trip, date) ? [date] : []),
-      ...(before.trip && before.day!.timetable.servicesOn(yesterday).has(before.trip.serviceId) && isRemoved(before.trip, yesterday) ? [yesterday] : []),
-    ];
-    const notices = noticesFor([date, ...cancelled]);
-    const why = cancelled.length ? ` A service notice cancels it: ${noticesFor(cancelled)[0]!.text}` : "";
-    throw notFound("TRIP_NOT_RUNNING", `This trip does not run on ${date}.${why}`, {
-      tripId,
-      date,
-      ...(await nextRun(feeds, day, asked.trip, date)),
-      ...(notices.length ? { notices } : {}),
-    });
+  if (run) {
+    const previous = !opts.dateGiven && asked.run && spill ? { previousDayRunStillUnderWay: spill.day.date } : {};
+    return { ...published(run.day, run.trip, date, snap, opts.now), ...previous };
   }
 
-  const { day, trip } = run;
-  const t = day.timetable;
-  const stops = trip.stopIds.map((id, i) => {
-    const dep = departureInstant(day.date, trip.departures[i]!);
-    return {
-      stopId: id,
-      name: stopRef(t, id).name,
-      sequence: i,
-      scheduledTime: dep.scheduledTime,
-      scheduled: dep.scheduled,
-      ...uncertainFlag(trip, day.date, i),
-      ...(trip.arrivals[i] === trip.departures[i] ? {} : { scheduledArrivalTime: departureInstant(day.date, trip.arrivals[i]!).scheduledTime }),
-    };
-  });
-  const expected = expectedByTimetable(run, opts.now);
-  return {
-    tripId: trip.id,
-    line: trip.lineId,
-    direction: trip.direction,
-    headsign: trip.headsign,
+  // The feed's own id of a bus on the road.
+  if (snap && !asked.trip && !before.trip) {
+    const onRoad = snap.runs
+      .filter((r) => r.fix.tripId === tripId && (!opts.dateGiven || r.serviceDate === date))
+      .sort((a, b) => Number(b.serviceDate === date) - Number(a.serviceDate === date) || b.fix.fixAt - a.fix.fixAt)[0];
+    const day = onRoad && (await feedIfPublished(feeds, onRoad.serviceDate));
+    if (onRoad?.trip && day) return published(day, onRoad.trip, date, snap, opts.now);
+    const only = day && liveOnlyRuns(snap).find((r) => r.fix.tripId === tripId && r.serviceDate === onRoad!.serviceDate);
+    if (only) return liveOnly(day!, only, date, snap, opts.now);
+  }
+
+  // Throws TIMETABLE_NOT_PUBLISHED for an uncovered date.
+  const day = asked.day ?? (await feeds.forDate(date));
+  if (!asked.trip) {
+    throw notFound(
+      "TRIP_NOT_FOUND",
+      "No trip has this id in the timetable for this date, nor on the road now. Trip ids change between timetable versions.",
+      { tripId, date },
+    );
+  }
+  const notices = noticesFor([date]);
+  throw notFound("TRIP_NOT_RUNNING", `This trip does not run on ${date}.`, {
+    tripId,
     date,
-    serviceDate: day.date,
-    ...TIMETABLE_ONLY,
-    feed: feedRef(day.feed),
-    ...noticeField([date, day.date]),
-    ...(uncertainFrom(trip, day.date) === 0 ? { uncertain: true } : {}),
-    from: stopRef(t, trip.stopIds[0]!),
-    to: stopRef(t, trip.stopIds.at(-1)!),
-    wheelchairAccessible: trip.wheelchairAccessible,
-    stops,
-    ...(expected ? { expectedByTimetable: expected } : {}),
-    // Asked without a date just after midnight, the caller may mean the run that began the evening before.
-    ...(!opts.dateGiven && asked.run && spill ? { previousDayRunStillUnderWay: spill.day.date } : {}),
-  };
+    ...(await nextRun(feeds, day, asked.trip, date)),
+    ...(notices.length ? { notices } : {}),
+  });
 }
 
-/** Where the timetable puts the train now; nothing observed. Only while the run is under way. */
-function expectedByTimetable({ day, trip }: Run, now: number) {
-  const departures = Array.from(trip.departures, (s) => departureInstant(day.date, s).at);
-  const end = departureInstant(day.date, trip.arrivals.at(-1)!).at;
-  if (now < departures[0]! || now >= end) return null;
-  let i = 0;
-  while (i + 2 < departures.length && departures[i + 1]! <= now) i++;
+interface Source {
+  tripId: string;
+  /** The published trip, or the one whose stops and running times a live-only bus borrows. */
+  trip: Trip;
+  /** Epoch ms per position. */
+  scheduled: number[];
+  run: LiveRun | null;
+  vehicles: LiveRun[];
+  /** The first position a notice makes doubtful. */
+  uncertainFrom: number;
+}
+
+function published(day: FeedForDate, trip: Trip, date: string, snap: LiveSnapshot | null, now: number) {
+  const serviceDate = day.date;
+  const start = serviceDayStart(serviceDate);
+  return detail(day, date, snap, now, {
+    tripId: trip.id,
+    trip,
+    scheduled: Array.from(trip.departures, (s) => start + s * 1000),
+    run: snap?.byTrip.get(liveKey(serviceDate, trip.id)) ?? null,
+    vehicles: snap?.runs.filter((r) => r.trip?.id === trip.id && r.serviceDate === serviceDate) ?? [],
+    uncertainFrom: uncertainFrom(trip, serviceDate),
+  });
+}
+
+function liveOnly(day: FeedForDate, run: LiveRun, date: string, snap: LiveSnapshot, now: number) {
+  return detail(day, date, snap, now, {
+    tripId: run.fix.tripId!,
+    trip: run.reference!,
+    scheduled: [...run.scheduled!],
+    run,
+    vehicles: snap.runs.filter((r) => r.fix.tripId === run.fix.tripId && r.serviceDate === run.serviceDate),
+    uncertainFrom: run.reference!.stopIds.length,
+  });
+}
+
+function detail(day: FeedForDate, date: string, snap: LiveSnapshot | null, now: number, s: Source) {
+  const t = day.timetable;
+  const serviceDate = s.run?.serviceDate ?? day.date;
+  const matches = serviceDate >= addDays(lisbonNow(now).date, -1) && snap ? snap.matchesTimetable : null;
+  const next = s.run?.nextIndex ?? null;
+  const stops = s.trip.stopIds.map((id, i) => {
+    const at = s.run ? positionIn(s.run, s.trip.stopIds, i) : -1;
+    const status = next === null || at < 0 ? null : at < next ? ("passed" as const) : at === next ? ("next" as const) : ("upcoming" as const);
+    const eta = status === "passed" || at < 0 ? null : (s.run!.etas[at] ?? null);
+    return {
+      sequence: sequenceAt(t, s.trip, i),
+      stopId: id,
+      name: stopRef(t, id).name,
+      ...timing(s.scheduled[i]!, eta),
+      status,
+      ...(eta === null && (matches === false || i >= s.uncertainFrom) ? { uncertain: true as const } : {}),
+    };
+  });
+  const vehicles = s.vehicles.map((r) => describeVehicle(t, r, now)).sort((a, b) => (a.vehicleId < b.vehicleId ? -1 : a.vehicleId > b.vehicleId ? 1 : 0));
   return {
-    asOf: epochToLisbonIso(now),
-    betweenStopIds: [trip.stopIds[i]!, trip.stopIds[i + 1]!],
-    note: "Worked out from the timetable only. Not a live position: the train may be late, early or cancelled.",
+    tripId: s.tripId,
+    line: s.trip.lineId,
+    lineName: lineNameOf(t, s.trip.lineId),
+    headsign: s.trip.headsign,
+    direction: s.trip.direction,
+    patternId: s.trip.patternId,
+    serviceDate,
+    live: snap !== null && (date === lisbonNow(now).date || s.run !== null),
+    ...(snap ? realtimeFields(snap) : {}),
+    vehicles,
+    assignedVehicleId: vehicles.length === 1 ? vehicles[0]!.vehicleId : null,
+    assignedVehicleCurrentTripId: null,
+    statusSource: next === null ? ("none" as const) : ("eta" as const),
+    stops,
+    unreliableEtasIgnored: 0,
+    timetable: timetableRef(day.feed, matches),
+    ...noticeField([...new Set([serviceDate, ...(now < lisbonToEpoch(serviceDate, "04:00") ? [addDays(serviceDate, -1)] : [])])]),
   };
 }
 

@@ -1,70 +1,33 @@
-import { lisbonNow } from "../lib/time.js";
+/** GET /lines and /lines/:line, in unir-mcp's shapes. */
+import { badRequest } from "../lib/errors.js";
+import { cmp, cmpLineNumber, expand, normalize, scoreText } from "../lib/text.js";
+import { addDays, lisbonNow } from "../lib/time.js";
 import type { FeedStore, IsoDate, Line, LoadedFeed, Pattern, Timetable } from "./feed/index.js";
 import { noticeField } from "./notices.js";
-import { feedRef, requireLine, TIMETABLE_ONLY } from "./schedule.js";
+import { feedIfPublished, headsignOf, type LineInfo, lineInfo, patternsOf, requireLine, timetableRef } from "./schedule.js";
 
-export interface LineView {
-  /** Short name, e.g. "Bx". */
-  id: string;
-  /** Built from the stops where its trips start and end: "Campanhã – ISMAI / Fórum Maia". */
-  name: string;
-  color: string | null;
-  textColor: string | null;
-  /** Null when no timetable covers the date. Service date: trips after midnight belong to the day they started. */
-  runsOnDate: boolean | null;
-  tripsOnDate: number | null;
-  directions: {
-    direction: 0 | 1;
-    headsigns: string[];
-    /** Longest first; a line can have more than one stop sequence in a direction. */
-    patterns: { headsign: string; tripsOnDate: number | null; stops: { id: string; name: string }[] }[];
-  }[];
+export const DEFAULT_LINE_LIMIT = 20;
+
+/** Number or route id first, then the line's name, then where its buses are headed. */
+export function scoreLine(t: Timetable, line: Line, info: LineInfo, q: string): number {
+  const ids = [line.id, ...line.routeIds].map(normalize);
+  if (ids.includes(q)) return 200;
+  if (/^\d+$/.test(q)) return ids.some((id) => id.startsWith(q)) ? 150 : 0;
+  const written = expand(q);
+  // As written, or just under that with abbreviations written out on both sides.
+  const score = (text: string) => Math.max(scoreText(text, q), scoreText(expand(text), written) - 2);
+  const byName = score(info.name);
+  const byPlace = Math.max(0, ...patternsOf(t, line.id).flatMap((p) => p.trips.map((trip) => trip.headsign)).filter((h, i, all) => all.indexOf(h) === i).map(score));
+  return Math.max(byName, Math.round(byPlace * 0.7));
 }
 
-/** The two ends, each with every stop that trips use there, longest pattern first. */
-export function lineName(t: Timetable, patterns: readonly Pattern[]): string {
-  const ends = [new Set<string>(), new Set<string>()] as const;
-  for (const p of [...patterns].sort((a, b) => a.direction - b.direction)) {
-    ends[p.direction].add(t.stop(p.stopIds[0]!)!.name);
-    ends[1 - p.direction]!.add(t.stop(p.stopIds.at(-1)!)!.name);
-  }
-  return ends
-    .map((e) => [...e].join(" / "))
-    .filter(Boolean)
-    .join(" – ");
+/** Every date this pattern has a trip on, within its feed. */
+function serviceDates(t: Timetable, p: Pattern): IsoDate[] {
+  const services = new Set(p.trips.map((trip) => trip.serviceId));
+  const out: IsoDate[] = [];
+  for (let d = t.validFrom; d <= t.validUntil; d = addDays(d, 1)) if ([...services].some((s) => t.servicesOn(d).has(s))) out.push(d);
+  return out;
 }
-
-function lineView(t: Timetable, line: Line, date: IsoDate): LineView {
-  const covered = t.covers(date);
-  const patterns = t.patterns.filter((p) => p.lineId === line.id);
-  const count = (p: Pattern) => p.trips.filter((trip) => t.runsOn(trip, date)).length;
-  const directions = ([0, 1] as const).flatMap((direction) => {
-    const own = patterns.filter((p) => p.direction === direction);
-    if (!own.length) return [];
-    const views = own.map((p) => ({
-      headsign: p.trips[0]!.headsign,
-      tripsOnDate: covered ? count(p) : null,
-      stops: p.stopIds.map((id) => ({ id, name: t.stop(id)!.name })),
-    }));
-    return [{ direction, headsigns: [...new Set(own.flatMap((p) => p.trips.map((trip) => trip.headsign)))], patterns: views }];
-  });
-  const trips = covered ? directions.flatMap((d) => d.patterns).reduce((n, p) => n + p.tripsOnDate!, 0) : null;
-  return {
-    id: line.id,
-    name: lineName(t, patterns),
-    color: line.color,
-    textColor: line.textColor,
-    runsOnDate: trips === null ? null : trips > 0,
-    tripsOnDate: trips,
-    directions,
-  };
-}
-
-/** A line without its stop lists. */
-const summary = ({ textColor: _, directions, ...line }: LineView) => ({
-  ...line,
-  directions: directions.map(({ direction, headsigns }) => ({ direction, headsigns })),
-});
 
 export class LineService {
   constructor(
@@ -72,25 +35,50 @@ export class LineService {
     private readonly now: () => number = Date.now,
   ) {}
 
-  /**
-   * A date asked for must be published (422 otherwise). Without one the lines are still listed after the timetable
-   * expires, with `runsOnDate` null.
-   */
-  private async load(date: IsoDate | undefined): Promise<LoadedFeed & { date: IsoDate }> {
-    if (date) return this.feeds.forDate(date);
-    return { ...(await this.feeds.current()), date: lisbonNow(this.now()).date };
+  /** Lines outlive the timetable: listed from today's feed, or the newest one. */
+  async list(p: { query?: string; limit?: number } = {}) {
+    const { timetable: t } = await this.feeds.current();
+    const query = p.query?.trim() || undefined;
+    const q = query === undefined ? undefined : normalize(query);
+    if (query !== undefined && !q) throw badRequest("INVALID_REQUEST", "The query has no letters or digits.");
+    const limit = p.limit ?? DEFAULT_LINE_LIMIT;
+    const ranked = t.lines
+      .map((line) => {
+        const info = lineInfo(t, line);
+        return { info, score: q === undefined ? 1 : scoreLine(t, line, info, q) };
+      })
+      .filter((x) => x.score > 0)
+      .sort((a, b) => b.score - a.score || cmpLineNumber(a.info.id, b.info.id));
+    return { lines: ranked.slice(0, limit).map((x) => x.info), truncated: ranked.length > limit };
   }
 
-  async list(date?: IsoDate, { compact = false } = {}) {
-    const d = await this.load(date);
-    const lines = d.timetable.lines.map((l) => lineView(d.timetable, l, d.date));
-    return { ...TIMETABLE_ONLY, feed: feedRef(d.feed), date: d.date, ...noticeField([d.date]), lines: compact ? lines.map(summary) : lines };
-  }
-
-  /** By short name or route id ("Bx" or "Bexp"), any case. */
-  async get(id: string, date?: IsoDate) {
-    const d = await this.load(date);
-    const line = requireLine(id, d.timetable);
-    return { ...TIMETABLE_ONLY, feed: feedRef(d.feed), date: d.date, ...noticeField([d.date]), line: lineView(d.timetable, line, d.date) };
+  /** By painted number or route id ("ZC" or "107"), any case. `timetable` is null when no feed covers the date. */
+  async get(id: string, date: IsoDate = lisbonNow(this.now()).date) {
+    const found = await feedIfPublished(this.feeds, date);
+    const { timetable: t, feed }: LoadedFeed = found ?? (await this.feeds.current());
+    const line = requireLine(id, t);
+    const directions = patternsOf(t, line.id).map((p) => {
+      const dates = serviceDates(t, p);
+      const tripsOnDate = p.trips.filter((trip) => t.runsOn(trip, date)).length;
+      return {
+        patternId: p.id,
+        direction: p.direction,
+        headsign: headsignOf(p.trips),
+        runsOnDate: tripsOnDate > 0,
+        tripsOnDate,
+        firstServiceDate: dates[0] ?? null,
+        lastServiceDate: dates.at(-1) ?? null,
+        nextServiceDate: dates.find((d) => d >= date) ?? null,
+        stops: p.stopIds.map((stopId, i) => ({
+          sequence: p.sequences?.[i] ?? i + 1,
+          stopId,
+          known: true,
+          name: t.stop(stopId)!.name,
+          distance: p.distances?.[i] ?? null,
+        })),
+      };
+    });
+    directions.sort((a, b) => a.direction - b.direction || cmp(a.patternId, b.patternId));
+    return { line: lineInfo(t, line), date, timetable: found ? timetableRef(feed) : null, ...noticeField([date]), directions };
   }
 }

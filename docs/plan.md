@@ -56,7 +56,7 @@ The ten of `unir-mcp`, same names and parameters: `find_stops`, `find_lines`, `g
 | E. transportai | provider `stcp` in the transportai repo (a pull request) | answer shapes of `unir-mcp` |
 
 - [x] 0. Sources checked live, plan, scaffold.
-- [ ] 1. Parts A to D, then integration on live data, memory measured.
+- [x] 1. Parts A to D, then integration on live data, memory measured.
 - [ ] 2. Part E.
 
 ## Not doing

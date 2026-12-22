@@ -10,23 +10,25 @@
 export type IsoDate = string;
 
 export interface Stop {
-  /** GTFS stop_id (the parent stop's id, if the feed ever has platforms), e.g. "5726". */
+  /** GTFS stop_id (the parent stop's id, if the feed ever has platforms): the code printed on the pole, e.g. "AAL1". */
   readonly id: string;
   readonly name: string;
   readonly lat: number;
   readonly lon: number;
-  /** Andante fare zone (stops.zone_id), e.g. "PRT1". */
+  /** Andante fare zone (stops.zone_id), e.g. "PRT1". Not a municipality. */
   readonly zone: string | null;
 }
 
 export interface Line {
-  /** route_short_name ("A", "Bx"), which is what people call the line; the route_id if a route has none. */
+  /** route_short_name ("200", "ZC"), which is what is painted on the bus; the route_id if a route has none. */
   readonly id: string;
-  /** GTFS route_ids behind this line, e.g. ["Bexp"]. */
+  /** GTFS route_ids behind this line, e.g. ["107"] for ZC. */
   readonly routeIds: readonly string[];
   /** "#RRGGBB" */
   readonly color: string | null;
   readonly textColor: string | null;
+  /** route_long_name, as published (upper case). */
+  readonly longName?: string | null;
 }
 
 /** A distinct stop sequence of one line in one direction. */
@@ -36,6 +38,10 @@ export interface Pattern {
   readonly lineId: string;
   readonly direction: 0 | 1;
   readonly stopIds: readonly string[];
+  /** GTFS stop_sequence per index of `stopIds` (from one trip of the pattern). */
+  readonly sequences?: readonly number[];
+  /** shape_dist_traveled per index, as published (metres); null where the feed has none. */
+  readonly distances?: readonly (number | null)[];
   /** Trips following this pattern (all services), sorted by first departure then id. */
   readonly trips: readonly Trip[];
 }
@@ -81,7 +87,7 @@ export interface Transfer {
   readonly minSeconds: number | null;
 }
 
-export type FeedSource = "operator" | "portal" | "extra";
+export type FeedSource = "portal" | "extra";
 
 /** Where the data behind an answer came from. */
 export interface FeedMeta {

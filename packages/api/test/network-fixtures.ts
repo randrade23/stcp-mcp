@@ -1,4 +1,4 @@
-/** A small hand-written network, a fake geocoder and a fake status page. Nothing here reaches the network. */
+/** A small hand-written network and a fake geocoder. Nothing here reaches the network. */
 import { vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { feedZip, NOW, standard } from "./helpers.js";
@@ -6,41 +6,47 @@ import { feedZip, NOW, standard } from "./helpers.js";
 const csv = (...rows: string[]) => `${rows.join("\n")}\n`;
 
 export const STOPS = [
-  ["5726", "Trindade", 41.1523, -8.6093, "PRT1"],
-  ["5766", "Aliados", 41.1486, -8.6109, "PRT1"],
-  ["5778", "São Bento", 41.1455, -8.6105, "PRT1"],
-  ["5791", "Hospital São João", 41.183, -8.602, "PRT3"],
-  ["5725", "NorteShopping I Sete Bicas", 41.1824, -8.6521, "PRT2"],
-  ["5723", "Senhor de Matosinhos", 41.188, -8.69, "MTS1"],
-  ["5782", "Aeroporto", 41.237, -8.67, "VCD8"],
-  ["5754", "Araújo", 41.21, -8.65, "MAI1"],
-  ["5756", "Castêlo da Maia", 41.26, -8.62, "MAI2"],
-  ["5731", "Árvore", 41.34, -8.72, "VCD3"],
-  ["5746", "Póvoa de Varzim", 41.378, -8.758, "PV_VC"],
+  ["TRD1", "TRINDADE", 41.1518, -8.6096, "PRT1"],
+  // One pole each side of the avenue, and a second id on one of them.
+  ["AAL1", "AV.ALIADOS", 41.1489, -8.6113, "PRT1"],
+  ["AAL2", "AV. ALIADOS", 41.14961, -8.61016, "PRT1"],
+  ["1AL2", "AV.ALIADOS", 41.14961, -8.61016, "PRT1"],
+  ["SBT1", "SÃO BENTO", 41.1455, -8.6105, "PRT1"],
+  ["HSJ1", "HOSP. S. JOÃO (METRO)", 41.183, -8.602, "PRT3"],
+  ["CMS1", "CASA DA MÚSICA (METRO)", 41.1588, -8.6308, "PRT1"],
+  // One name, two places kilometres apart.
+  ["IGR1", "IGREJA", 41.188, -8.69, "MTS1"],
+  ["IGR2", "IGREJA", 41.26, -8.62, "MAI2"],
+  ["ARV1", "ÁRVORE", 41.34, -8.72, "VCD8"],
 ] as const;
 
-/** line, service, direction, stop ids. */
+/** route id, service, direction, stop ids. */
 const TRIPS: [string, string, 0 | 1, string[]][] = [
-  ["A", "WK", 0, ["5726", "5725", "5723"]],
-  ["A", "WK", 1, ["5723", "5725", "5726"]],
-  ["B", "WK", 0, ["5726", "5725", "5731", "5746"]],
-  ["B", "WK", 1, ["5746", "5731", "5725", "5726"]],
-  ["Bexp", "WK", 0, ["5726", "5746"]],
-  ["D", "WK", 0, ["5791", "5726", "5766", "5778"]],
-  ["D", "WK", 0, ["5791", "5726", "5766"]],
-  ["D", "WK", 0, ["5791", "5726", "5766"]],
-  // A line that does not exist today, on Saturdays only.
-  ["G", "SAT", 0, ["5782", "5754", "5756"]],
+  ["200", "WK", 0, ["TRD1", "AAL1", "SBT1"]],
+  ["200", "WK", 1, ["SBT1", "AAL2", "TRD1"]],
+  ["200", "WK", 0, ["TRD1", "AAL1"]],
+  ["107", "WK", 0, ["HSJ1", "CMS1", "IGR1"]],
+  ["10M", "SAT", 0, ["IGR2", "ARV1", "1AL2"]],
+  ["3M", "SAT", 0, ["TRD1", "IGR2"]],
 ];
 
 export const FEED = feedZip({
   files: {
     "stops.txt": csv("stop_id,stop_name,stop_lat,stop_lon,zone_id", ...STOPS.map((s) => s.join(","))),
-    "routes.txt": csv("route_id,route_short_name,route_color,route_text_color", "A,A,199fda,FFFFFF", "B,B,c63920,FFFFFF", "Bexp,Bx,c63920,FFFFFF", "D,D,ebbc14,", "G,G,ff69b4,000000"),
-    "trips.txt": csv("route_id,service_id,trip_id,direction_id", ...TRIPS.map(([r, s, d], i) => `${r},${s},t${i},${d}`)),
+    "routes.txt": csv(
+      "route_id,route_short_name,route_long_name,route_color,route_text_color",
+      "200,200,BOLHÃO - CASTELO DO QUEIJO,199fda,FFFFFF",
+      "107,ZC,ESTÁDIO DO DRAGÃO - AREIAS,187EC2,FFFFFF",
+      "10M,10M,AV.ALIADOS - VILA D'ESTE,000000,FFFFFF",
+      "3M,3M,,000000,FFFFFF",
+    ),
+    "trips.txt": csv(
+      "route_id,service_id,trip_id,trip_headsign,direction_id",
+      ...TRIPS.map(([r, s, d, ids], i) => `${r},${s},t${i},${STOPS.find((x) => x[0] === ids.at(-1))![1]},${d}`),
+    ),
     "stop_times.txt": csv(
-      "trip_id,arrival_time,departure_time,stop_id,stop_sequence",
-      ...TRIPS.flatMap(([, , , ids], i) => ids.map((id, n) => `t${i},${8 + i}:0${n}:00,${8 + i}:0${n}:00,${id},${n}`)),
+      "shape_dist_traveled,trip_id,arrival_time,departure_time,stop_id,stop_sequence",
+      ...TRIPS.flatMap(([, , , ids], i) => ids.map((id, n) => `${n * 400},t${i},${8 + i}:0${n}:00,${8 + i}:0${n}:00,${id},${n + 1}`)),
     ),
     "calendar.txt": csv(
       "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date",
@@ -48,51 +54,16 @@ export const FEED = feedZip({
       "SAT,0,0,0,0,0,1,0,20260907,20261231",
     ),
     "calendar_dates.txt": "service_id,date,exception_type\n",
-    "fare_attributes.txt": csv("fare_id,price,currency_type", "Z2,1.40,EUR", "Z3,1.85,EUR", "Z4,2.30,EUR"),
-    "fare_rules.txt": csv(
-      "fare_id,origin_id,destination_id",
-      "Z3,VCD8,MAI1",
-      "Z2,VCD8,MAI1",
-      "Z2,VCD8,MAI2",
-      "Z3,VCD8,MAI2",
-      "Z3,VCD3,MAI1",
-      "Z4,VCD3,MAI1",
-      "Z3,VCD3,MAI2",
-      "Z4,VCD3,MAI2",
-      "Z2,MAI1,VCD8",
-      "Z2,PRT1,PRT1",
-    ),
+    "fare_attributes.txt": null,
+    "fare_rules.txt": null,
     "transfers.txt": null,
     "shapes.txt": null,
   },
 });
 
 export const GEOCODER = "https://go.tmlmobilidade.pt/hub/api/v1/motis/geocode";
-export const STATUS_PAGE = "https://www.metrodoporto.pt/";
-
 export const hit = (name: string, lat: number, lon: number, area?: string) => ({ name, lat, lon, areas: area ? [{ name: area, default: true }] : [] });
 export const geocoded = (...data: ReturnType<typeof hit>[]) => JSON.stringify({ data, error: null, status_code: "200" });
-
-export const ICONS: Record<string, string> = { A: "lina_a-01_1_38_38.png", B: "linha_b-01_1_38_38.png", D: "lina_d-01_1_38_38.png" };
-
-export type Entry = [title: string, text: string, icon?: string];
-
-export const OK_ENTRIES: Entry[] = [
-  ["Trindade - Sr. de Matosinhos", "Ok", ICONS.A],
-  ["Trindade - P&oacute;voa de Varzim", "OK", ICONS.B],
-  ["Hospital S. Jo&atilde;o - S&atilde;o Bento", "Ok.", ICONS.D],
-];
-
-export function statusPage(entries: Entry[] = OK_ENTRIES, { id = "links_list_20", heading = "Estado das Linhas" } = {}): string {
-  const li = ([title, text, icon]: Entry) =>
-    `<li>${icon ? `<div class="image"><img alt="" src="/imgcrop/x/${icon}" /></div>` : ""}
-     <div class="title widget_field"><div class="widget_value"><h4>${title}</h4></div></div>
-     <div class="text widget_field"><div class="widget_value"><div class="writer_text"><p>${text}</p><div class="clear"></div></div></div></div></li>`;
-  return `<html><body><div id="links_list_1" class="widget links_list"><ul><li><h4>Um - Outro</h4><p>no</p></li></ul></div>
-    ${heading ? `<div id="article_63" class="widget article"><div class="writer_text"><h4>${heading}</h4></div></div>` : ""}
-    <div id="${id}" class="widget links_list"><script>var s = "<li><h4>x</h4></li>";</script><ul>${entries.map(li).join("")}</ul></div>
-    <div id="links_list_19" class="widget links_list"><ul><li><h4>Depois - Fora</h4><p>no</p></li></ul></div></body></html>`;
-}
 
 export type Reply = string | number | Error | "hang";
 
@@ -111,7 +82,7 @@ export function fakeFetch(routes: Record<string, Reply>) {
   return { routes, requests, fetch: fetchImpl };
 }
 
-/** The app over the fixture feed, with the geocoder and status page stubbed as the global `fetch`. */
+/** The app over the fixture feed, with the geocoder stubbed as the global `fetch`. */
 export function testApp(routes: Record<string, Reply> = {}, feed: Uint8Array = FEED, now: () => number = () => NOW) {
   const web = fakeFetch(routes);
   vi.stubGlobal("fetch", web.fetch);

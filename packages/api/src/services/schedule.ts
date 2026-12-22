@@ -1,5 +1,7 @@
 /**
- * A line's timetable for one service date, plus the helpers shared with departures.ts and trips.ts.
+ * A line's timetable for one service date (GET /lines/:line/schedule), plus the helpers shared with departures.ts,
+ * trips.ts and the network answers: `lineInfo` (a line as answers carry it) and `timetableRef` (which timetable an
+ * answer rests on).
  *
  * A service time becomes an instant as GTFS defines it (lib/time.ts `serviceDayStart`), so on the nights the clocks
  * change the wall-clock time shown can differ by an hour from the one printed, and durations stay true.
@@ -15,6 +17,49 @@ export const TIMETABLE_ONLY = { realtime: false, source: "timetable" } as const;
 
 /** Which timetable an answer rests on. */
 export const feedRef = ({ source, validFrom, validUntil }: FeedMeta) => ({ source, validFrom, validUntil });
+
+/** The `timetable` object of answers. */
+export interface TimetableRef {
+  source: FeedMeta["source"];
+  validFrom: string;
+  validUntil: string;
+  publishedAt: string | null;
+  version: string | null;
+  /** Whether the buses on the road run this timetable; null when not known (no live data, or not today). */
+  matchesLiveService: boolean | null;
+  /** Present when `matchesLiveService` is false. */
+  note?: string;
+}
+
+export const MISMATCH_NOTE = "The buses are running a different timetable from the published one, so times without live data may be wrong.";
+
+export function timetableRef(f: FeedMeta, matchesLiveService: boolean | null = null): TimetableRef {
+  const { source, validFrom, validUntil, publishedAt, version } = f;
+  return { source, validFrom, validUntil, publishedAt, version, matchesLiveService, ...(matchesLiveService === false ? { note: MISMATCH_NOTE } : {}) };
+}
+
+/** A line's patterns, by direction, longest first. */
+export const patternsOf = (t: Timetable, lineId: string) => t.patterns.filter((p) => p.lineId === lineId);
+
+/** A line as answers carry it: `id` is the number painted on the bus. */
+export interface LineInfo {
+  id: string;
+  routeId: string;
+  name: string;
+  color: string | null;
+  textColor: string | null;
+  patternIds: string[];
+}
+
+export function lineInfo(t: Timetable, l: Line): LineInfo {
+  const patterns = patternsOf(t, l.id);
+  // The feed's own long name; failing that, where the longest pattern starts and ends.
+  const longest = [...patterns].sort((a, b) => b.stopIds.length - a.stopIds.length)[0];
+  const ends = longest ? `${stopRef(t, longest.stopIds[0]!).name} - ${stopRef(t, longest.stopIds.at(-1)!).name}` : l.id;
+  return { id: l.id, routeId: l.routeIds[0]!, name: l.longName || ends, color: l.color, textColor: l.textColor, patternIds: patterns.map((p) => p.id) };
+}
+
+export const headsignOf = (trips: readonly Trip[]) => [...new Set(trips.map((t) => t.headsign))].sort(cmp).join(" / ");
 
 export const stopRef = (t: Timetable, id: string) => ({ id, name: t.stop(id)?.name ?? id });
 
@@ -76,83 +121,64 @@ export function notRunningReason(t: Timetable, lineId: string, date: string) {
   return { reason: `Line ${lineId} is not scheduled on ${day} ${date}: ${why}.`, runsOnDays };
 }
 
-export async function lineSchedule(feeds: FeedStore, lineInput: string, date: string, opts: { direction?: 0 | 1; stop?: string } = {}) {
+export interface ScheduleOptions {
+  direction?: 0 | 1;
+  stop?: string;
+  /** Today's answer from the live layer; false marks every time uncertain. */
+  matchesLiveService?: boolean | null;
+}
+
+export async function lineSchedule(feeds: FeedStore, lineInput: string, date: string, opts: ScheduleOptions = {}) {
   const { timetable: t, feed } = await feeds.forDate(date);
   const line = requireLine(lineInput, t);
   const stop = opts.stop === undefined ? undefined : requireStop(opts.stop, t);
   if (stop && !lineAtStop(t, line.id, stop.id)) throw lineNotAtStop(line, stop);
+  const matches = opts.matchesLiveService ?? null;
 
-  const running = t.tripsOn(date).filter((x) => x.lineId === line.id);
-  const head = { line: { id: line.id, color: line.color }, date, serviceDate: date, ...TIMETABLE_ONLY, feed: feedRef(feed), ...noticeField([date]) };
-  if (!running.length) return { ...head, runs: false, ...notRunningReason(t, line.id, date), directions: [] };
-
-  const directions = ([0, 1] as const)
-    .filter((d) => opts.direction === undefined || d === opts.direction)
-    .flatMap((direction) => {
-      const rows: { trip: Trip; at: number; time: string; nextDay: boolean; uncertain?: true }[] = [];
-      for (const trip of running) {
-        if (trip.direction !== direction) continue;
-        const i = stop ? trip.stopIds.indexOf(stop.id) : 0;
-        if (i < 0 || i === trip.stopIds.length - 1) continue; // does not depart from there
-        const { at, scheduledTime, scheduled } = departureInstant(date, trip.departures[i]!);
-        rows.push({ trip, at, time: scheduledTime, nextDay: scheduled.slice(0, 10) !== date, ...uncertainFlag(trip, date, i) });
-      }
-      if (!rows.length) return [];
-      rows.sort((a, b) => a.at - b.at || cmp(a.trip.id, b.trip.id));
-
-      // Trips of one direction can start or end elsewhere: name each variant once and tag the rows with it.
-      const used = t.patterns.filter((p) => rows.some((r) => r.trip.patternId === p.id));
-      const keys = new Map(used.map((p, i) => [p.id, String.fromCharCode(97 + i)]));
-      const patterns = used.map((p) => ({
-        key: keys.get(p.id)!,
-        from: stopRef(t, p.stopIds[0]!),
-        to: stopRef(t, p.stopIds.at(-1)!),
-        stops: p.stopIds.length,
-        trips: rows.filter((r) => r.trip.patternId === p.id).length,
-      }));
+  const directions = patternsOf(t, line.id)
+    .filter((p) => opts.direction === undefined || p.direction === opts.direction)
+    .flatMap((pattern) => {
+      const running = pattern.trips.filter((x) => t.runsOn(x, date));
+      // Where times are given: every call at the stop asked for (a loop may call twice), else the first stop.
+      const at = pattern.stopIds.flatMap((id, i) => (i < pattern.stopIds.length - 1 && (stop ? id === stop.id : i === 0) ? [i] : []));
+      if (!running.length || !at.length) return [];
+      const rows = running.flatMap((trip) =>
+        at.map((i) => {
+          const { at: instant, scheduledTime, scheduled } = departureInstant(date, trip.departures[i]!);
+          return {
+            instant,
+            time: scheduledTime,
+            scheduled,
+            tripId: trip.id,
+            stopSequence: pattern.sequences?.[i] ?? i + 1,
+            endTime: departureInstant(date, trip.arrivals.at(-1)!).scheduledTime,
+            ...(matches === false ? { uncertain: true as const } : uncertainFlag(trip, date, i)),
+          };
+        }),
+      );
+      rows.sort((a, b) => a.instant - b.instant || cmp(a.tripId, b.tripId) || a.stopSequence - b.stopSequence);
       return [
         {
-          direction,
-          headsign: [...new Set(rows.map((r) => r.trip.headsign))].sort(cmp).join(" / "),
-          // Null: each time is at the start (`from`) of that row's pattern.
-          stop: stop ? stopRef(t, stop.id) : null,
-          patterns,
-          first: rows[0]!.time,
-          last: rows.at(-1)!.time,
-          departures: rows.map((r) => ({
-            time: r.time,
-            ...(r.nextDay ? { nextDay: true } : {}),
-            ...(r.uncertain ? { uncertain: true as const } : {}),
-            ...(patterns.length > 1 ? { pattern: keys.get(r.trip.patternId)! } : {}),
-            tripId: r.trip.id,
-          })),
+          patternId: pattern.id,
+          direction: pattern.direction,
+          headsign: headsignOf(running),
+          stop: stopRef(t, pattern.stopIds[at[0]!]!),
+          trips: rows.map(({ instant: _, ...row }) => row),
         },
       ];
     });
-  return {
-    ...head,
-    runs: true,
-    ...(directions.length ? {} : { reason: "No trips of the requested direction depart from this stop (they end here or do not call)." }),
-    directions,
-  };
+  return { line: lineInfo(t, line), date, timetable: timetableRef(feed, matches), ...noticeField([date]), directions };
 }
 
 type Schedule = Awaited<ReturnType<typeof lineSchedule>>;
 
-/**
- * The same timetable with the times of each pattern as a list of "HH:mm" (those after midnight come last) and without
- * trip ids: a fifth of the size of one object per departure.
- */
+/** The same timetable with the times of each pattern as a list of "HH:mm" and without trip ids: far smaller. */
 export function compactSchedule({ directions, ...head }: Schedule) {
   return {
     ...head,
-    directions: directions.map(({ departures, patterns, ...d }) => ({
-      ...d,
-      patterns: patterns.map(({ key, ...p }) => {
-        const own = departures.filter((x) => patterns.length === 1 || x.pattern === key);
-        const uncertainTimes = own.filter((x) => x.uncertain).map((x) => x.time);
-        return { ...p, times: own.map((x) => x.time), ...(uncertainTimes.length ? { uncertainTimes } : {}) };
-      }),
-    })),
+    directions: directions.map(({ trips, ...d }) => {
+      const uncertainTimes = trips.filter((x) => x.uncertain).map((x) => x.time);
+      return { ...d, times: trips.map((x) => x.time), ...(uncertainTimes.length ? { uncertainTimes } : {}) };
+    }),
   };
 }

@@ -9,14 +9,15 @@ import { type Register, type RegisterTools, registerTools } from "./tools.js";
  */
 export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "find_stops",
-  "get_lines",
+  "find_lines",
+  "get_line",
   "get_departures",
   "get_line_schedule",
   "get_trip",
+  "get_vehicles",
   "plan_trip",
   "plan_trips",
-  "get_fare",
-  "get_line_status",
+  "get_alerts",
 ]);
 
 export interface ServerOptions {
@@ -33,13 +34,14 @@ export function createServer(api: ApiClient, options: ServerOptions = {}): McpSe
     { name: "stcp", version: "0.1.0" },
     {
       instructions:
-        "Unofficial tools for STCP, the light rail network of the Porto metropolitan area, from its published GTFS " +
-        "timetable. Stops have ids (digits, e.g. \"5726\"): use find_stops to get them from names or places, then pass ids on. " +
-        "plan_trip, plan_trips and find_stops' near also take an exact stop name, \"lat,lon\" or a place. Lines are " +
-        "letters (\"A\", \"D\", \"Bx\"). There is no realtime data: every time is a timetable time in Portugal local time, never " +
-        "live. Answers may carry notices (the operator's announcements, e.g. early closing on a holiday): they override what the " +
-        "usual timetable would suggest, so tell the user. TIMETABLE_NOT_PUBLISHED (none published for that date) and " +
-        "TIMETABLE_UNAVAILABLE (could not be fetched, try later) do not mean there is no service.",
+        "Unofficial tools for STCP, the city buses of Porto (no trams, Metro, UNIR or CP trains). A stop id is the code on the " +
+        "pole (\"AAL1\"): get ids with find_stops, as several stops share a name (e.g. opposite sides of a street). Lines are " +
+        "the painted number (\"200\", \"3M\", \"ZC\"). Times are Portugal local time. realtime: true is our own estimate from " +
+        "the bus's position, not an operator prediction. If timetable.matchesLiveService is false, the buses are not running " +
+        "the published timetable: pass timetable.note on to the user. Pass on notices and uncertain too. realtimeAvailable: false " +
+        "means unknown, never \"no buses\"; with realtimePartial: true (or realtime.partial in plans) live data is incomplete, " +
+        "so a missing bus proves nothing. Errors " +
+        "TIMETABLE_NOT_PUBLISHED and TIMETABLE_UNAVAILABLE do not mean there is no service: say it is unknown.",
     },
   );
 

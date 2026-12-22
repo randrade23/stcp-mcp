@@ -1,13 +1,12 @@
+/** GET /stops and /stops/:id, in unir-mcp's shapes. */
 import { badRequest, notFound } from "../lib/errors.js";
 import { haversineMeters } from "../lib/geo.js";
-import { cmp, normalize, scoreText } from "../lib/text.js";
+import { cmp, cmpLineNumber, expand, normalize, scoreText } from "../lib/text.js";
 import type { FeedStore, Stop, Timetable } from "./feed/index.js";
-import { looksLikeCoordinates, nameParts, parseLatLon, type PlaceResolver, type ResolvedPlace } from "./places.js";
-import { feedRef, requireStop, TIMETABLE_ONLY } from "./schedule.js";
+import { looksLikeCoordinates, parseLatLon, type PlaceResolver, type ResolvedPlace, stemName } from "./places.js";
+import { requireStop } from "./schedule.js";
 
-export { nameParts };
-
-export const DEFAULT_RADIUS_M = 1000;
+export const DEFAULT_RADIUS_M = 500;
 export const DEFAULT_LIMIT = 10;
 
 export interface StopView {
@@ -15,10 +14,11 @@ export interface StopView {
   name: string;
   latitude: number;
   longitude: number;
-  zone: string | null;
   lines: string[];
   /** The (line, headsign) pairs departing from here: none for a trip that ends here. */
   directions: { line: string; headsign: string }[];
+  /** Other stop ids within 15 m; absent when there are none. */
+  sameSpot?: string[];
   /** Straight line from `place`. */
   distanceM?: number;
 }
@@ -33,31 +33,51 @@ export interface StopSearch {
 export function stopView(t: Timetable, s: Stop): StopView {
   const lines = new Set<string>();
   const directions = new Map<string, { line: string; headsign: string }>();
-  for (const { trip, index } of t.callsAt(s.id)) {
-    lines.add(trip.lineId);
-    if (index < trip.stopIds.length - 1) directions.set(`${trip.lineId}\n${trip.headsign}`, { line: trip.lineId, headsign: trip.headsign });
+  for (const { pattern, index } of t.patternsAt(s.id)) {
+    lines.add(pattern.lineId);
+    if (index === pattern.stopIds.length - 1) continue;
+    for (const { headsign } of pattern.trips) directions.set(`${pattern.lineId}\n${headsign}`, { line: pattern.lineId, headsign });
   }
+  const sameSpot = t.sameSpot(s.id);
   return {
     id: s.id,
     name: s.name,
     latitude: s.lat,
     longitude: s.lon,
-    zone: s.zone,
-    lines: [...lines].sort(cmp),
-    directions: [...directions.values()].sort((a, b) => cmp(a.line, b.line) || cmp(a.headsign, b.headsign)),
+    lines: [...lines].sort(cmpLineNumber),
+    directions: [...directions.values()].sort((a, b) => cmpLineNumber(a.line, b.line) || cmp(a.headsign, b.headsign)),
+    ...(sameSpot.length ? { sameSpot: [...sameSpot] } : {}),
   };
+}
+
+/** Every query word starts a word of the name, or has its initial there: "hospital pedro hispano" for "HOSP. P. HISPANO". */
+function initialsFit(name: string, q: string): boolean {
+  if (!q || !/(?<!\p{L})\p{L}\./u.test(name)) return false;
+  const words = expand(name).split(" ");
+  let whole = 0;
+  const fits = q.split(" ").every((w) => {
+    if (words.some((x) => x.length > 1 && x.startsWith(w))) return ++whole > 0;
+    return words.some((x) => x.length === 1 && w.length > 1 && w.startsWith(x));
+  });
+  return fits && whole > 0;
 }
 
 /**
  * How well a stop matches an already-normalized query (0 = not at all): id 200, then exact name, prefix, all
- * words, partial (see `scoreText`). A match on one half of a double name counts just under one on the whole name.
+ * words, partial (see `scoreText`). A match on the name without its "(METRO)" counts just under one on the whole name,
+ * and one that needs abbreviations written out ("HOSP. S. JOÃO") just under one that does not.
  */
 export function scoreStop(s: Pick<Stop, "id" | "name">, q: string): number {
+  // Nothing but filler words; the feed also has a stop whose id is ".".
+  if (!q) return 0;
   if (q === normalize(s.id)) return 200;
-  const parts = nameParts(s.name);
-  const best = Math.max(scoreText(s.name, q), ...(parts.length > 1 ? parts.map((p) => scoreText(p, q) - 1) : []));
-  if (best > 0) return best;
-  // "norte shopping" for "NorteShopping".
+  const stem = stemName(s.name);
+  const best = Math.max(scoreText(s.name, q), stem === s.name ? 0 : scoreText(stem, q) - 1);
+  const written = expand(q);
+  const long = scoreText(expand(s.name), written) - 2;
+  if (Math.max(best, long) > 0) return Math.max(best, long);
+  if (initialsFit(s.name, written)) return 45;
+  // "norte shopping" for "NORTESHOPPING".
   const squeezed = q.replaceAll(" ", "");
   return squeezed.length >= 4 && normalize(s.name).replaceAll(" ", "").includes(squeezed) ? 40 : 0;
 }
@@ -71,15 +91,15 @@ export class StopService {
   async search(p: StopSearch) {
     const query = p.query?.trim() || undefined;
     const near = p.near?.trim() || undefined;
-    if (!query && !near) throw badRequest("INVALID_REQUEST", 'Pass a query (stop name or id), near ("lat,lon" or a place), or both.');
+    if (!query && !near) throw badRequest("MISSING_QUERY", 'Pass a query (stop name or id), near ("lat,lon" or a place), or both.');
     if (near && looksLikeCoordinates(near) && !parseLatLon(near)) throw badRequest("INVALID_REQUEST", "Those coordinates are out of range.");
-    const { timetable: t, feed } = await this.feeds.current();
+    const { timetable: t } = await this.feeds.current();
 
     let place: ResolvedPlace | undefined;
     let otherPlaces: ResolvedPlace[] | undefined;
     if (near) {
       const found = await this.places.locate(near);
-      if (!found) throw notFound("PLACE_NOT_FOUND", 'No such place was found around the metro. Try another name or pass "lat,lon".');
+      if (!found) throw notFound("PLACE_NOT_FOUND", 'No such place was found in the STCP area. Try another name or pass "lat,lon".');
       place = found.place;
       otherPlaces = found.otherPlaces.length ? found.otherPlaces : undefined;
     }
@@ -87,6 +107,8 @@ export class StopService {
     const q = query === undefined ? undefined : normalize(query);
     const radiusM = p.radiusM ?? DEFAULT_RADIUS_M;
     const limit = p.limit ?? DEFAULT_LIMIT;
+    // The stops a place names come first, before any other that happens to be nearer its middle.
+    const named = new Set(place?.stopIds);
     const hits = t.stops
       .map((s) => ({
         s,
@@ -94,13 +116,9 @@ export class StopService {
         distanceM: place ? Math.round(haversineMeters(place.latitude, place.longitude, s.lat, s.lon)) : undefined,
       }))
       .filter((x) => (q === undefined || x.score > 0) && (x.distanceM === undefined || x.distanceM <= radiusM))
-      // Near a place, nearest first (the stop it names, if it names one, before any other); otherwise the best name
-      // first. `t.stops` is already in name order.
-      .sort((a, b) => Number(b.s.id === place?.stopId) - Number(a.s.id === place?.stopId) || (a.distanceM ?? 0) - (b.distanceM ?? 0) || b.score - a.score);
+      .sort((a, b) => Number(named.has(b.s.id)) - Number(named.has(a.s.id)) || b.score - a.score || (a.distanceM ?? 0) - (b.distanceM ?? 0) || cmp(a.s.id, b.s.id));
 
     return {
-      ...TIMETABLE_ONLY,
-      feed: feedRef(feed),
       ...(place ? { place } : {}),
       ...(otherPlaces ? { otherPlaces } : {}),
       stops: hits.slice(0, limit).map(({ s, distanceM }) => ({ ...stopView(t, s), ...(distanceM === undefined ? {} : { distanceM }) })),
@@ -109,7 +127,7 @@ export class StopService {
   }
 
   async get(id: string) {
-    const { timetable: t, feed } = await this.feeds.current();
-    return { ...TIMETABLE_ONLY, feed: feedRef(feed), stop: stopView(t, requireStop(id, t)) };
+    const { timetable: t } = await this.feeds.current();
+    return { stop: stopView(t, requireStop(id, t)) };
   }
 }

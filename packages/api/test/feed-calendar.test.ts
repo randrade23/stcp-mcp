@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { callsOnDay, formatClock, formatServiceTime, parseFeed, serviceDays, tripRuns } from "../src/services/feed/index.js";
 import { serviceTimeToEpoch } from "../src/lib/time.js";
-import { feedFiles, feedZip, standard, zipFiles } from "./helpers.js";
+import { feedZip, standard } from "./helpers.js";
 
 const t = parseFeed(feedZip());
 const on = (date: string) => [...t.servicesOn(date)].sort();
@@ -16,31 +16,9 @@ describe("calendar", () => {
     expect(t.warnings.join("\n")).toMatch(/do not exist, ignored: BexDF/);
   });
 
-  it("drops the weekday express on a weekday holiday, and says so", () => {
-    expect(on("2026-12-08")).toEqual(["ADF"]);
-    expect(t.runsOn(t.trip("BX1")!, "2026-12-08")).toBe(false);
-    expect(t.warnings.join("\n")).toMatch(/BexpU \(line Bx\) is ignored on 2026-12-08/);
-  });
-
-  // Each condition of the rule, removed one at a time, leaves the feed as it is.
-  const exceptions = (...rows: string[]) => `service_id,date,exception_type\n${rows.join("\n")}\n`;
-  const variant = (files: Record<string, string>) => parseFeed(zipFiles(feedFiles({ files })));
-
-  it("keeps it when the feed does not treat the date as a holiday", () => {
-    for (const rows of [["ADF,20261208,1"], ["AU,20261208,2"], ["AS,20261208,1", "AU,20261208,2"]]) {
-      expect(variant({ "calendar_dates.txt": exceptions(...rows) }).servicesOn("2026-12-08").has("BexpU")).toBe(true);
-    }
-  });
-
-  it("keeps a weekday service whose line does run on Sundays", () => {
-    const trips = feedFiles()["trips.txt"]! + "Bexp,ADF,BXS,Três,0,sh,1\n";
-    const times = feedFiles()["stop_times.txt"]! + "BXS,9:00:00,9:00:00,S1,0\nBXS,9:10:00,9:10:00,S3,1\n";
-    expect(variant({ "trips.txt": trips, "stop_times.txt": times }).servicesOn("2026-12-08").has("BexpU")).toBe(true);
-  });
-
-  it("never touches weekends", () => {
-    const f = variant({ "calendar_dates.txt": exceptions("ADF,20261219,1", "BexpU,20261219,1", "AU,20261219,2") });
-    expect(f.servicesOn("2026-12-19").has("BexpU")).toBe(true);
+  it("takes the exceptions as they are: no holiday rule is built in", () => {
+    expect(on("2026-12-08")).toEqual(["ADF", "BexpU"]);
+    expect(t.runsOn(t.trip("BX1")!, "2026-12-08")).toBe(true);
   });
 });
 

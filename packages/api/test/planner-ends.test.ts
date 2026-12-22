@@ -1,4 +1,4 @@
-/** Walking less at a point end: the same train, boarded or left at a stop closer to it. */
+/** Walking less at a point end: the same bus, boarded or left at a stop closer to it. */
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Network, Route } from "../src/services/planner/network.js";
 import type { Endpoint, SearchOptions } from "../src/services/planner/raptor.js";
@@ -14,7 +14,7 @@ const RULE = { toleranceSeconds: 180, minSavedM: 50 };
 function network(...lines: [number, number][][]): Network {
   const routes: Route[] = lines.map((calls, i) => {
     const times = calls.map((c) => c[1]);
-    return { stops: calls.map((c) => c[0]), trips: [{ id: `t${i}`, line: `${i}`, headsign: "", serviceDate: "2026-12-21", arr: times, dep: times, uncertainFrom: times.length }] };
+    return { stops: calls.map((c) => c[0]), trips: [{ id: `t${i}`, line: `${i}`, headsign: "", serviceDate: "2026-12-21", base: 0, arr: times, dep: times, uncertainFrom: times.length }] };
   });
   const n = 1 + Math.max(...routes.flatMap((r) => r.stops));
   const stopRoutes: [number, number][][] = Array.from({ length: n }, () => []);
@@ -25,7 +25,6 @@ function network(...lines: [number, number][][]): Network {
     routes,
     stopRoutes,
     footpaths: Array.from({ length: n }, () => []),
-    transferPoints: new Set(),
   };
 }
 
@@ -50,7 +49,7 @@ describe("destination", () => {
   const dest = at({ 1: [300, 300], 2: [100, 100] });
   const line = (atTwo: number) => network([[0, 100], [1, 1000], [2, atTwo]]);
 
-  it("stays on the train to a closer stop that costs no more than the tolerance", () => {
+  it("stays on the bus to a closer stop that costs no more than the tolerance", () => {
     expect(run(line(1380), origin, dest)).toEqual([{ leave: 100, arrive: 1480, walkM: 100, rides: ["0>2@0-2"] }]);
   });
 
@@ -67,7 +66,7 @@ describe("destination", () => {
     expect(run(line(1380), origin, dest, { origin: true })[0]).toMatchObject({ arrive: 1300, rides: ["0>1@0-1"] });
   });
 
-  it("moves the last train of a journey with a change", () => {
+  it("moves the last bus of a journey with a change", () => {
     const net = network([[0, 100], [1, 500]], [[1, 700], [2, 1000], [3, 1150]]);
     expect(run(net, origin, at({ 2: [300, 300], 3: [100, 100] }))).toEqual([{ leave: 100, arrive: 1250, walkM: 100, rides: ["0>1@0-1", "1>3@0-2"] }]);
   });
@@ -101,7 +100,7 @@ describe("origin", () => {
   });
 
   it("boards further along when that is the shorter walk and the raw search did not", () => {
-    // Walking to 1 is shorter, but its train is caught earlier at 0 by leaving later.
+    // Walking to 1 is shorter, but its bus is caught earlier at 0 by leaving later.
     const net = network([[0, 1000], [1, 1100], [2, 1500]]);
     expect(run(net, at({ 0: [100, 300], 1: [250, 100] }), dest)[0]).toMatchObject({ leave: 850, walkM: 100, rides: ["1>2@1-2"] });
   });
@@ -159,6 +158,6 @@ describe("GET /plan with a point for an end", () => {
       }
     }
     const walk = (await get(plan(NEAR_T1, "41.15,-8.6795"))).body;
-    expect(walk.itineraries.map((i: Json) => i.rides)).toEqual([0]);
+    expect(walk.itineraries.map((i: Json) => i.buses)).toEqual([0]);
   });
 });

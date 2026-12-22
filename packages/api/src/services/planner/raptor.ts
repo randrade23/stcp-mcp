@@ -1,15 +1,15 @@
-import type { Network } from "./network.js";
+import { arrAt, depAt, type Network, type RTrip } from "./network.js";
 
 /**
  * RAPTOR (Delling, Pajor, Werneck, "Round-Based Public Transit Routing", 2012). Round k finds the earliest arrival
- * with at most k trains, so one search yields the Pareto set of (arrival, number of trains), for any number of
+ * with at most k buses, so one search yields the Pareto set of (arrival, number of buses), for any number of
  * destinations at once.
  */
 
 export interface SearchOptions {
-  /** Changing trains (at the same stop, or before walking to another) takes at least this. */
+  /** Changing buses (at the same stop, or before walking to another) takes at least this. */
   minChangeSeconds: number;
-  /** A change never waits longer than this for the next train (no overnight "changes"). */
+  /** A change never waits longer than this for the next bus (no overnight "changes"). */
   maxChangeWaitSeconds: number;
 }
 
@@ -35,12 +35,18 @@ export interface Journey {
   arrival: number;
 }
 
+/** What a search for backups adds: the first bus is boarded by `latestLeave` plus the walk, and banned trips never. */
+export interface Limits {
+  latestLeave?: number;
+  banned?: ReadonlySet<RTrip>;
+}
+
 /** How a stop became boardable in a round. */
 type Ready = { kind: "origin"; walkS: number; walkM: number } | { kind: "change"; from: number };
 
-export function raptor(net: Network, origin: Endpoint, dests: readonly Endpoint[], t0: number, maxRides: number, o: SearchOptions): Journey[][] {
+export function raptor(net: Network, origin: Endpoint, dests: readonly Endpoint[], t0: number, maxRides: number, o: SearchOptions, { latestLeave = Infinity, banned }: Limits = {}): Journey[][] {
   const n = net.stops.length;
-  /** Earliest time one can board at a stop, and the earliest arrival there by train. */
+  /** Earliest time one can board at a stop, and the earliest arrival there by bus. */
   const ready = new Float64Array(n).fill(Infinity);
   const arrived = new Float64Array(n).fill(Infinity);
   const readyLab: (Ready | undefined)[][] = [new Array<Ready | undefined>(n)];
@@ -50,6 +56,10 @@ export function raptor(net: Network, origin: Endpoint, dests: readonly Endpoint[
   let target = Infinity;
   const out: Journey[][] = dests.map(() => []);
 
+  const queuePos = new Int32Array(net.routes.length).fill(-1);
+  const queued: number[] = [];
+  /** Each destination's stops in stop order, so that ties go the same way. */
+  const ends = dests.map((d) => [...d].sort((a, b) => a[0] - b[0]));
   let marked: number[] = [];
   for (const [s, [ws, wm]] of [...origin].sort((a, b) => a[0] - b[0])) {
     ready[s] = t0 + ws;
@@ -57,7 +67,7 @@ export function raptor(net: Network, origin: Endpoint, dests: readonly Endpoint[
     marked.push(s);
   }
 
-  /** The label one boards on at s using at most `k` trains. */
+  /** The label one boards on at s using at most `k` buses. */
   const labelAt = (k: number, s: number): { round: number; lab: Ready } => {
     for (let r = k; r >= 0; r--) {
       const lab = readyLab[r]![s];
@@ -85,25 +95,30 @@ export function raptor(net: Network, origin: Endpoint, dests: readonly Endpoint[
     const rides = new Array<Ride | undefined>(n);
     rideLab.push(rides);
 
-    const queue = new Map<number, number>();
+    // The first marked position of every route through a marked stop, scanned in route order.
+    queued.length = 0;
     for (const s of marked) {
       for (const [r, pos] of net.stopRoutes[s]!) {
-        const q = queue.get(r);
-        if (q === undefined || pos < q) queue.set(r, pos);
+        const q = queuePos[r]!;
+        if (q < 0) queued.push(r);
+        if (q < 0 || pos < q) queuePos[r] = pos;
       }
     }
+    queued.sort((a, b) => a - b);
 
     const improved = new Set<number>();
-    for (const r of [...queue.keys()].sort((a, b) => a - b)) {
+    for (const r of queued) {
       const route = net.routes[r]!;
+      const first = queuePos[r]!;
+      queuePos[r] = -1;
       let trip = -1;
       let boardPos = -1;
-      /** When boarded straight from the origin: when one leaves it (train time - walk). Else null. */
+      /** When boarded straight from the origin: when one leaves it (bus time - walk). Else null. */
       let boardLeave: number | null = null;
-      for (let pos = queue.get(r)!; pos < route.stops.length; pos++) {
+      for (let pos = first; pos < route.stops.length; pos++) {
         const s = route.stops[pos]!;
         if (trip >= 0) {
-          const a = route.trips[trip]!.arr[pos]!;
+          const a = arrAt(route.trips[trip]!, pos);
           if (a < Math.min(arrived[s]!, target)) {
             arrived[s] = a;
             rides[s] = { route: r, trip, boardPos, alightPos: pos };
@@ -114,12 +129,12 @@ export function raptor(net: Network, origin: Endpoint, dests: readonly Endpoint[
         if (pos === route.stops.length - 1 || from === Infinity) continue;
         const { lab } = labelAt(k - 1, s);
         const accessWalk = lab.kind === "origin" ? lab.walkS : null;
-        const latest = accessWalk === null ? from + o.maxChangeWaitSeconds : Infinity;
+        const latest = accessWalk === null ? from + o.maxChangeWaitSeconds : latestLeave + accessWalk;
         if (trip >= 0) {
-          const tt = route.trips[trip]!.dep[pos]!;
-          // The same train, also boardable here straight from the origin, leaving it later: wait for it here rather
+          const tt = depAt(route.trips[trip]!, pos);
+          // The same bus, also boardable here straight from the origin, leaving it later: wait for it here rather
           // than walk further to catch it earlier along the line.
-          if (boardLeave !== null && accessWalk !== null && tt >= from && tt - accessWalk > boardLeave) {
+          if (boardLeave !== null && accessWalk !== null && tt >= from && tt <= latest && tt - accessWalk > boardLeave) {
             boardPos = pos;
             boardLeave = tt - accessWalk;
           }
@@ -129,13 +144,14 @@ export function raptor(net: Network, origin: Endpoint, dests: readonly Endpoint[
         let hi = route.trips.length;
         while (lo < hi) {
           const mid = (lo + hi) >> 1;
-          if (route.trips[mid]!.dep[pos]! >= from) hi = mid;
+          if (depAt(route.trips[mid]!, pos) >= from) hi = mid;
           else lo = mid + 1;
         }
-        if (lo < route.trips.length && route.trips[lo]!.dep[pos]! <= latest && (trip < 0 || lo < trip)) {
+        if (banned) while (lo < route.trips.length && banned.has(route.trips[lo]!)) lo++;
+        if (lo < route.trips.length && depAt(route.trips[lo]!, pos) <= latest && (trip < 0 || lo < trip)) {
           trip = lo;
           boardPos = pos;
-          boardLeave = accessWalk !== null ? route.trips[lo]!.dep[pos]! - accessWalk : null;
+          boardLeave = accessWalk !== null ? depAt(route.trips[lo]!, pos) - accessWalk : null;
         }
       }
     }
@@ -156,9 +172,9 @@ export function raptor(net: Network, origin: Endpoint, dests: readonly Endpoint[
       for (const w of net.footpaths[s]!) offer(w.to, at + w.seconds, s);
     }
 
-    dests.forEach((dest, d) => {
+    ends.forEach((dest, d) => {
       let found: { s: number; v: number; e: [number, number] } | null = null;
-      for (const [s, e] of [...dest].sort((a, b) => a[0] - b[0])) {
+      for (const [s, e] of dest) {
         if (!rides[s]) continue;
         const v = arrived[s]! + e[0];
         if (v < targets[d]! && (!found || v < found.v)) found = { s, v, e };
