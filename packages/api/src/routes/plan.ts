@@ -16,8 +16,8 @@ const options = {
   limit: z.coerce.number().int().min(1).max(10).optional(),
 };
 
-export function planRoutes({ feeds, now, places, live }: RouteDeps): Hono {
-  const planner = new PlannerService(feeds, now, places, live);
+export function planRoutes({ feeds, now, live }: RouteDeps): Hono {
+  const planner = new PlannerService(feeds, now, live);
   const routes = new Hono();
 
   routes.get("/plan", zValidator("query", z.object({ ...options, to: end }), validationHook), async (c) => {

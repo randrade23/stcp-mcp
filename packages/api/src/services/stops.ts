@@ -3,7 +3,7 @@ import { badRequest, notFound } from "../lib/errors.js";
 import { haversineMeters } from "../lib/geo.js";
 import { cmp, cmpLineNumber, expand, normalize, scoreText } from "../lib/text.js";
 import type { FeedStore, Stop, Timetable } from "./feed/index.js";
-import { looksLikeCoordinates, parseLatLon, type PlaceResolver, type ResolvedPlace, stemName } from "./places.js";
+import { middle, resolvePlace, stemName } from "./places.js";
 import { requireStop } from "./schedule.js";
 
 export const DEFAULT_RADIUS_M = 500;
@@ -28,6 +28,31 @@ export interface StopSearch {
   near?: string;
   radiusM?: number;
   limit?: number;
+}
+
+/** Where `near` is: the point given, or the stop (or the poles of one name) it names. */
+export interface NearPlace {
+  name: string;
+  latitude: number;
+  longitude: number;
+  source?: "stop";
+  /** Set when the text named one pole. */
+  stopId?: string;
+  /** Every pole of that name there; the position is their middle. */
+  stopIds?: string[];
+}
+
+function nearPlace(text: string, t: Timetable): NearPlace {
+  const found = resolvePlace(text, t);
+  if ("point" in found) return { name: text, ...found.point };
+  const poles = found.stops;
+  return {
+    name: poles[0]!.name,
+    ...middle(poles),
+    source: "stop",
+    ...(poles.length === 1 ? { stopId: poles[0]!.id } : {}),
+    stopIds: poles.map((s) => s.id),
+  };
 }
 
 export function stopView(t: Timetable, s: Stop): StopView {
@@ -83,26 +108,14 @@ export function scoreStop(s: Pick<Stop, "id" | "name">, q: string): number {
 }
 
 export class StopService {
-  constructor(
-    private readonly feeds: FeedStore,
-    private readonly places: PlaceResolver,
-  ) {}
+  constructor(private readonly feeds: FeedStore) {}
 
   async search(p: StopSearch) {
     const query = p.query?.trim() || undefined;
     const near = p.near?.trim() || undefined;
-    if (!query && !near) throw badRequest("MISSING_QUERY", 'Pass a query (stop name or id), near ("lat,lon" or a place), or both.');
-    if (near && looksLikeCoordinates(near) && !parseLatLon(near)) throw badRequest("INVALID_REQUEST", "Those coordinates are out of range.");
+    if (!query && !near) throw badRequest("MISSING_QUERY", 'Pass a query (stop name or id), near (a stop name, stop id or "lat,lon"), or both.');
     const { timetable: t } = await this.feeds.current();
-
-    let place: ResolvedPlace | undefined;
-    let otherPlaces: ResolvedPlace[] | undefined;
-    if (near) {
-      const found = await this.places.locate(near);
-      if (!found) throw notFound("PLACE_NOT_FOUND", 'No such place was found in the STCP area. Try another name or pass "lat,lon".');
-      place = found.place;
-      otherPlaces = found.otherPlaces.length ? found.otherPlaces : undefined;
-    }
+    const place = near ? nearPlace(near, t) : undefined;
 
     const q = query === undefined ? undefined : normalize(query);
     const radiusM = p.radiusM ?? DEFAULT_RADIUS_M;
@@ -120,7 +133,6 @@ export class StopService {
 
     return {
       ...(place ? { place } : {}),
-      ...(otherPlaces ? { otherPlaces } : {}),
       stops: hits.slice(0, limit).map(({ s, distanceM }) => ({ ...stopView(t, s), ...(distanceM === undefined ? {} : { distanceM }) })),
       truncated: hits.length > limit,
     };

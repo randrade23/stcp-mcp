@@ -12,8 +12,7 @@ An unofficial MCP server for **STCP**, the city buses of Porto. It answers quest
 agent ──MCP/stdio or HTTP──▶ packages/mcp ──HTTP──▶ packages/api ──┬─HTTPS─▶ GTFS zip (Porto open data)
                              (thin tool layer)      (REST: all     ├─WSS───▶ live bus positions (Porto Digital MQTT)
                                                      the logic)    ├─HTTPS─▶ live bus positions (FIWARE, fallback)
-                                                                   ├─HTTPS─▶ stcp.pt service-change page
-                                                                   └─HTTPS─▶ TML geocoder (place names)
+                                                                   └─HTTPS─▶ stcp.pt service-change page
 ```
 
 - [`docs/data-sources.md`](docs/data-sources.md): where the data comes from and its quirks.
@@ -105,8 +104,8 @@ The same ten tools, with the same parameter names, as [unir-mcp](https://github.
 
 | Tool | Parameters | What it does |
 |---|---|---|
-| `find_stops` | `query?`, `near?`, `radius?` (50-5000 m), `limit?` (1-50) | Stops by name (in full or as STCP shortens it: "Hospital São João" finds "HOSP. S. JOÃO") or id, and/or near `lat,lon` or a place: ids, lines, directions. |
-| `find_lines` | `query?`, `limit?` (1-100) | Lines by number, name or place served. |
+| `find_stops` | `query?`, `near?`, `radius?` (50-5000 m), `limit?` (1-50) | Stops by name (in full or as STCP shortens it: "Hospital São João" finds "HOSP. S. JOÃO") or id, and/or near `lat,lon`, a stop id or an exact stop name: ids, lines, directions. |
+| `find_lines` | `query?`, `limit?` (1-100) | Lines by number, name or headsign. |
 | `get_line` | `line`, `date?` | A line's directions and ordered stops. |
 | `get_departures` | `stop`, `date?`, `after?`, `line?`, `limit?` (1-100, default 20) | Next buses at one stop, live where the bus is on the road. |
 | `get_line_schedule` | `line`, `date?`, `direction?` (0/1), `stop?` | A line's published timetable for one day. |
@@ -116,6 +115,7 @@ The same ten tools, with the same parameter names, as [unir-mcp](https://github.
 | `plan_trips` | as `plan_trip`, with `to` an array of 1 to 12 destinations | One origin to several destinations in one call. |
 | `get_alerts` | `line?`, `stop?` | Current and upcoming service changes. |
 
+- **Places.** `near`, `from` and `to` take a stop id, an exact stop name (accents, case and abbreviations aside) or `lat,lon`. Addresses and other place names are not looked up (`PLACE_NOT_FOUND`): resolve them yourself and pass coordinates. A name shared by stops more than a short walk apart is `STOP_AMBIGUOUS`, with each candidate's stop ids, position and lines.
 - A **stop id** is the code printed on the pole (`AAL1`). Several stops share a name (usually opposite sides of a street) and several ids can stand at the same spot: those are listed as `sameSpot`, and each has its own buses.
 - A **line** is the number painted on the bus (`200`, `3M`, `ZC`).
 - `date` is `YYYY-MM-DD`, `today` or `tomorrow`; `after` is `HH:mm`. Both are Portugal local time.
@@ -175,14 +175,13 @@ Future dates can be wrong in the same way, with nothing on the road to show it.
 | Bus positions | GTFS-RT over MQTT, Porto Digital (`mmt.portodigital.pt`) | none stated |
 | Bus positions (fallback) | [Porto open data, bus location](https://dadosabertos.cm-porto.pt/dataset/urban-platform-bus-location) (FIWARE) | CC0 |
 | Service changes | STCP website | none stated |
-| Place names | TML (Transportes Metropolitanos do Porto) geocoder | none stated |
 
-Timetable and positions: STCP, Câmara Municipal do Porto and Porto Digital. CC0 does not require attribution; it is given anyway. `stcp.pt/api/*` is never called: the site's `robots.txt` disallows it. The geocoder gets the place text only; `lat,lon` and stop ids never leave the API.
+Timetable and positions: STCP, Câmara Municipal do Porto and Porto Digital. CC0 does not require attribution; it is given anyway. `stcp.pt/api/*` is never called: the site's `robots.txt` disallows it. Nothing a caller passes is sent to any of these sources.
 
 ## REST API
 
 ```
-GET /stops?query=&near=lat,lon|place&radius=&limit=
+GET /stops?query=&near=lat,lon|stop&radius=&limit=
 GET /stops/:id
 GET /lines?query=&limit=
 GET /lines/:line?date=

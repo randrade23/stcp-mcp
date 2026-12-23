@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { expand, normalize } from "../src/lib/text.js";
 import type { Stop } from "../src/services/feed/index.js";
-import { stopsNamed } from "../src/services/places.js";
+import { placesNamed } from "../src/services/places.js";
 import { scoreStop } from "../src/services/stops.js";
 
 describe("expand", () => {
@@ -52,7 +52,7 @@ it("a query of filler words finds nothing, not even the stop named \".\"", () =>
 it("a full name is the stop, for journeys", () => {
   const stop = (id: string, name: string): Stop => ({ id, name, lat: 41, lon: -8, zone: null });
   const stops = [stop("1", "AV.ALIADOS"), stop("2", "SÃO BENTO"), stop("3", "S. BENTO")];
-  expect(stopsNamed("Avenida dos Aliados", stops).map((s) => s.id)).toEqual(["1"]);
+  expect(placesNamed("Avenida dos Aliados", stops).flat().map((s) => s.id)).toEqual(["1"]);
   // As written wins.
-  expect(stopsNamed("São Bento", stops).map((s) => s.id)).toEqual(["2"]);
+  expect(placesNamed("São Bento", stops).flat().map((s) => s.id)).toEqual(["2"]);
 });

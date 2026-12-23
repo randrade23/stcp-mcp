@@ -16,7 +16,7 @@ export const notFound = (code: string, msg: string, details?: Record<string, unk
 export const conflict = (code: string, msg: string, details?: Record<string, unknown>) => new AppError(409, code, msg, details);
 
 /**
- * A failure talking to a data source (operator website, open-data portal, geocoder); the app answers 502.
+ * A failure talking to a data source (operator website, open-data portal, live positions); the app answers 502.
  * The message reaches the caller, so it must not echo request arguments.
  */
 export class UpstreamError extends Error {

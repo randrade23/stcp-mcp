@@ -1,6 +1,6 @@
 /**
  * Readiness of the MCP server: its own API container answers. Not the third-party upstream behind that API
- * (CP's site, the TML hub): the API's /healthz is local and never touches it, so an upstream outage never
+ * (the open-data portal, the live positions): the API's /healthz is local and never touches it, so an upstream outage never
  * makes this fail and never makes a container restart.
  */
 export interface Readiness {

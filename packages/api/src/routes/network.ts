@@ -26,11 +26,11 @@ const linesQuery = z.object({
 });
 
 function noMunicipality(input: string | undefined) {
-  if (input !== undefined) throw badRequest("MUNICIPALITY_NOT_SUPPORTED", "STCP's data does not say which municipality a stop is in. Use a place name (near) instead.");
+  if (input !== undefined) throw badRequest("MUNICIPALITY_NOT_SUPPORTED", "STCP's data does not say which municipality a stop is in. Use near (a stop name, stop id or \"lat,lon\") instead.");
 }
 
-export function networkRoutes({ feeds, now, places }: RouteDeps): Hono {
-  const stops = new StopService(feeds, places);
+export function networkRoutes({ feeds, now }: RouteDeps): Hono {
+  const stops = new StopService(feeds);
   const lines = new LineService(feeds, now);
   const routes = new Hono();
   routes.get("/stops", zValidator("query", stopsQuery, validationHook), async (c) => {
