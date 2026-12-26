@@ -58,7 +58,8 @@ describe("the ten tools end to end", () => {
   it("departures, schedule, trip and vehicles without live data", async () => {
     const board = await call("get_departures", { stop: "S1", after: "05:00" });
     const { tripId } = board.departures[0];
-    expect(board.departures[0]).toMatchObject({ realtime: false });
+    expect(board.departures[0]).not.toHaveProperty("realtime"); // a timetable row says nothing
+    expect(board.realtimeAvailable).toBe(false);
     expect((await call("get_trip", { tripId })).stops.length).toBeGreaterThan(1);
     expect((await call("get_line_schedule", { line: "A", direction: 0 })).directions.length).toBe(1);
     expect(await call("get_vehicles", { line: "A" })).toMatchObject({ vehicles: [] });

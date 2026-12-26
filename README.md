@@ -115,6 +115,8 @@ The same ten tools, with the same parameter names, as [unir-mcp](https://github.
 | `plan_trips` | as `plan_trip`, with `to` an array of 1 to 12 destinations | One origin to several destinations in one call. |
 | `get_alerts` | `line?`, `stop?` | Current and upcoming service changes. |
 
+The MCP server's `get_departures` answer is compact: no internal ids, line colours or per-row null and false values. The REST API answers in full.
+
 - **Places.** `near`, `from` and `to` take a stop id, an exact stop name (accents, case and abbreviations aside) or `lat,lon`. Addresses and other place names are not looked up (`PLACE_NOT_FOUND`): resolve them yourself and pass coordinates. A name shared by stops more than a short walk apart is `STOP_AMBIGUOUS`, with each candidate's stop ids, position and lines.
 - A **stop id** is the code printed on the pole (`AAL1`). Several stops share a name (usually opposite sides of a street) and several ids can stand at the same spot: those are listed as `sameSpot`, and each has its own buses.
 - A **line** is the number painted on the bus (`200`, `3M`, `ZC`).
