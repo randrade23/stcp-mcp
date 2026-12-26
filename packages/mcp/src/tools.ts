@@ -37,8 +37,8 @@ const LINE = 'Line number as painted on the bus, e.g. "200", "3M", "ZC".';
 const DATE = 'Service date: "YYYY-MM-DD", "today" or "tomorrow" (Portugal time). Default today.';
 const AFTER = 'Only from this time on, "HH:mm". Default: now if the date is today, else 00:00.';
 const END =
-  'A stop id ("AAL1"), "lat,lon", or a place/address in the Porto area (geocoded: the answer shows the place used and ' +
-  "otherPlaces; partialMatch: true means check it is what the user meant).";
+  'A stop id ("AAL1"), an exact stop name ("Hospital São João") or "lat,lon"; no addresses or other place names. ' +
+  "A name shared by stops far apart is STOP_AMBIGUOUS, with the candidates and their ids.";
 const LIVE =
   "realtime: true rows have estimatedTime and delayMinutes, our own estimate from the bus position (estimateSource " +
   '"position"); realtime: false rows are timetable only. uncertain: true may not happen. If timetable.matchesLiveService is ' +
@@ -56,7 +56,7 @@ const date = z.string().optional().describe(DATE);
 const after = z.string().optional().describe(AFTER);
 const limit = (max: number, def: number, what = "results") => z.number().int().min(1).max(max).optional().describe(`Max ${what} (default ${def}).`);
 const maxTransfers = z.number().int().min(0).max(3).optional().describe("Most changes of bus (default 2; 0 = direct only).");
-const maxWalk = z.number().int().min(0).max(2000).optional().describe("Most metres (straight line) to walk to or from a stop for a place (default 800).");
+const maxWalk = z.number().int().min(0).max(2000).optional().describe("Most metres (straight line) to walk to or from a stop for \"lat,lon\" (default 800).");
 
 export const registerTools: RegisterTools = (register, api) => {
   register(
@@ -69,7 +69,10 @@ export const registerTools: RegisterTools = (register, api) => {
         "the same spot, whose buses are not included. Give query, near, or both.",
       inputSchema: {
         query: z.string().optional().describe("Stop name or part of it (accents and case ignored), or a stop id."),
-        near: z.string().optional().describe('"lat,lon" or a place/address in the Porto area; nearest first, with distanceM.'),
+        near: z
+          .string()
+          .optional()
+          .describe('"lat,lon", a stop id or an exact stop name (no addresses or other place names); nearest first, with distanceM.'),
         radius: z.number().int().min(50).max(5000).optional().describe("Metres around near (default 500)."),
         limit: limit(50, 10),
       },
@@ -82,9 +85,9 @@ export const registerTools: RegisterTools = (register, api) => {
     "find_lines",
     {
       title: "Find STCP lines",
-      description: "Searches bus lines by number or prefix, by name or by a place they serve.",
+      description: "Searches bus lines by number or prefix, by name or by a destination (headsign).",
       inputSchema: {
-        query: z.string().optional().describe("Line number, part of its name, or a place it serves."),
+        query: z.string().optional().describe("Line number, part of its name, or one of its headsigns."),
         limit: limit(100, 20),
       },
       annotations: readOnly,

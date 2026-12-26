@@ -11,12 +11,11 @@ agent ──MCP/stdio or HTTP──▶ packages/mcp ──HTTP──▶ packages
                              (thin tool layer)      (Hono REST: all ├─WSS───▶ GTFS-RT vehicle positions (Porto Digital MQTT)
                                                      the logic)     ├─HTTPS─▶ FIWARE vehicle positions (fallback)
                                                                     ├─HTTPS─▶ stcp.pt service-change page (alerts)
-                                                                    └─HTTPS─▶ TML hub geocoder (place names)
 ```
 
 Ports: API 8790, MCP over HTTP 8795. Env prefix `STCP_`. Stack: Node 22, pnpm workspace, TypeScript, Hono, zod, vitest.
 
-- The feed layer, planner ends, place search and hardening come from `metroporto-mcp`.
+- The feed layer, planner ends and hardening come from `metroporto-mcp`.
 - The live layer, live overlay in the planner, `backups` and the **answer shapes** come from `unir-mcp`, so a client written for UNIR reads STCP with little change.
 
 ## Tools (all read-only, one API call each)
@@ -26,6 +25,7 @@ The ten of `unir-mcp`, same names and parameters: `find_stops`, `find_lines`, `g
 ## Rules
 
 - **Stops** are GTFS `stop_id`s, the code printed on the pole ("AAL1"). Exact, case-insensitive. Names are searched only by `find_stops`. Several ids can stand at the same spot ("AAL2", "0AAL2", "1AL2"): they stay separate stops, and answers list the others as `sameSpot`.
+- **`near`, `from` and `to`** take a stop id, an exact stop name or `lat,lon`, and nothing else: no place search. Poles of one name chained within 250 m are one place; a name used in places far apart is `STOP_AMBIGUOUS`, with the candidates.
 - **Lines** are what is painted on the bus: `route_short_name` ("200", "3M", "ZC"). `route_id` is accepted too (ZC is `107`).
 - Every time carries what it rests on. `realtime: true` only with a fresh fix of that very bus. No delay is ever guessed for a bus with no fix.
 - **ETAs are ours.** No source we may use publishes them. They come from the bus's reported next stop and position plus the scheduled running times (below), so `estimateSource` is `"position"`.

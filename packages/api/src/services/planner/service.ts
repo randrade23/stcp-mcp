@@ -6,7 +6,7 @@ import { type FeedStore, serviceDays, type Stop, type Timetable } from "../feed/
 import type { LiveData } from "../live/types.js";
 import { noticeField, type NoticeRef } from "../notices.js";
 import { type TimetableRef, timetableRef } from "../schedule.js";
-import { looksLikeCoordinates, parseLatLon, type PlaceResolver, type ResolvedPlace, stopsNamed } from "../places.js";
+import { middle, resolvePlace } from "../places.js";
 import { findBackups } from "./backups.js";
 import { arrAt, buildNetwork, depAt, type Network, type NetworkFeeds, walkMetres, walkSeconds, type WalkModel } from "./network.js";
 import { withLive } from "./overlay.js";
@@ -53,20 +53,15 @@ const LIVE_GRACE_S = 10 * 60;
 const LIVE_AHEAD_S = 3 * 3600;
 /** Networks kept, one per query date. */
 const MAX_NETWORKS = 2;
-/** A stop code, so that a mistyped one is not looked up as a place. */
-const STOP_CODE = /^[0-9A-Z]{2,5}\d$/;
-
 export interface PlaceRef {
   type: "stop" | "place";
   stopId?: string;
   /** Set instead of stopId when a name is shared by several poles there: the journey may use any of them. */
   stopIds?: string[];
   name: string;
-  area?: string;
   latitude: number;
   longitude: number;
-  source?: "coordinates" | "geocoder";
-  partialMatch?: true;
+  source?: "coordinates";
 }
 
 export interface StopRef {
@@ -131,7 +126,6 @@ export interface Basis {
 export interface TripPlan extends Basis {
   from: PlaceRef;
   to: PlaceRef;
-  otherPlaces?: { from?: ResolvedPlace[]; to?: ResolvedPlace[] };
   itineraries: Itinerary[];
   /** Buses that leave before itineraries[backupFor] and arrive later, each with its best way on. */
   backups: (Itinerary & { backupFor: number })[];
@@ -143,7 +137,6 @@ export interface DestinationResult {
   to: string;
   /** Where it was resolved to; absent when it could not be. */
   destination?: PlaceRef;
-  otherPlaces?: ResolvedPlace[];
   itineraries: Itinerary[];
   note?: string;
   /** This destination failed; the others are unaffected. */
@@ -153,7 +146,6 @@ export interface DestinationResult {
 export interface TripPlans extends Basis {
   provider: string;
   from: PlaceRef;
-  otherPlaces?: ResolvedPlace[];
   /** One per destination, in input order. */
   results: DestinationResult[];
 }
@@ -175,7 +167,6 @@ export interface PlanManyRequest extends Omit<PlanRequest, "to"> {
 interface End {
   ref: PlaceRef;
   stops: Endpoint;
-  others: ResolvedPlace[];
 }
 
 interface Context {
@@ -194,7 +185,6 @@ export class PlannerService {
   constructor(
     private readonly feeds: FeedStore,
     private readonly now: () => number,
-    private readonly places: PlaceResolver,
     private readonly live: LiveData,
   ) {}
 
@@ -212,14 +202,9 @@ export class PlannerService {
     const backups = findBackups(c.net, from.stops, to.stops, mains, c.t0, c.o.maxTransfers + 1, c.o.limit, c.o, (start) => (j) =>
       walkLess(c.net, j, rule.origin ? from.stops : null, rule.dests[0] ? to.stops : null, start, rule),
     ).map(({ option, backupFor }) => ({ ...format(c, option, from.ref, to.ref), backupFor }));
-    const otherPlaces =
-      from.others.length || to.others.length
-        ? { ...(from.others.length ? { from: from.others } : {}), ...(to.others.length ? { to: to.others } : {}) }
-        : undefined;
     return {
       from: from.ref,
       to: to.ref,
-      ...(otherPlaces ? { otherPlaces } : {}),
       ...header(c, [...itineraries, ...backups]),
       itineraries,
       backups,
@@ -262,7 +247,6 @@ export class PlannerService {
       results[i] = {
         to: req.to[i]!,
         destination: end.ref,
-        ...(end.others.length ? { otherPlaces: end.others } : {}),
         itineraries,
         ...(itineraries.length === 0 ? { note: noJourneyNote(c.o) } : {}),
       };
@@ -270,7 +254,6 @@ export class PlannerService {
     return {
       provider: PROVIDER,
       from: from.ref,
-      ...(from.others.length ? { otherPlaces: from.others } : {}),
       ...header(c, results.flatMap((r) => r.itineraries)),
       results,
     };
@@ -343,32 +326,13 @@ export class PlannerService {
     return net;
   }
 
-  /** A stop id or name, "lat,lon" or a place, with the stops one can walk to from it. */
+  /** A stop id or name, or "lat,lon", with the stops one can walk to from it. */
   private async end(input: string, c: Context): Promise<End> {
     const text = input.trim();
     // An id is that pole, a name every pole bearing it there, looked up in the query date's own feed.
-    const exact = c.current.stop(text);
-    const named = exact ? [exact] : looksLikeCoordinates(text) ? [] : stopsNamed(text, c.current.stops);
-    if (named.length) return this.stopEnd(named, c);
-    const byPoint = looksLikeCoordinates(text);
-    if (byPoint && !parseLatLon(text)) throw badRequest("INVALID_REQUEST", "Those coordinates are out of range.");
-    if (STOP_CODE.test(text)) throw notFound("STOP_NOT_FOUND", "No stop has this id. Search names with /stops?query= (find_stops).", { id: text });
-    const located = await this.places.locate(text);
-    if (!located) throw notFound("PLACE_NOT_FOUND", 'No such place was found around the network. Try another name or pass "lat,lon".');
-    const { name, area, latitude, longitude, partialMatch, stopId, stopIds } = located.place;
-    // A stop with a context only geocoder answers can confirm ("Bolhão, Porto") is still that stop.
-    const confirmed = (stopIds ?? (stopId ? [stopId] : [])).flatMap((id) => c.current.stop(id) ?? []);
-    if (confirmed.length) return this.stopEnd(confirmed, c);
-    const ref: PlaceRef = {
-      type: "place",
-      name,
-      ...(area ? { area } : {}),
-      latitude,
-      longitude,
-      source: byPoint ? "coordinates" : "geocoder",
-      ...(partialMatch ? { partialMatch } : {}),
-    };
-    return this.placeEnd(ref, located.otherPlaces, c);
+    const found = resolvePlace(text, c.current);
+    if ("stops" in found) return this.stopEnd(found.stops, c);
+    return this.pointEnd({ type: "place", name: text, ...found.point, source: "coordinates" }, c);
   }
 
   private stopEnd(poles: Stop[], { net }: Context): End {
@@ -378,18 +342,17 @@ export class PlannerService {
       for (const w of net.footpaths[i]!) if (w.seconds < (stops.get(w.to)?.[0] ?? Infinity)) stops.set(w.to, [w.seconds, w.metres]);
     }
     const [first] = poles as [Stop, ...Stop[]];
-    const mean = (of: (s: Stop) => number) => poles.reduce((sum, s) => sum + of(s), 0) / poles.length;
     const ids = poles.length === 1 ? { stopId: first.id } : { stopIds: poles.map((s) => s.id) };
-    return { ref: { type: "stop", ...ids, name: first.name, latitude: mean((s) => s.lat), longitude: mean((s) => s.lon) }, stops, others: [] };
+    return { ref: { type: "stop", ...ids, name: first.name, ...middle(poles) }, stops };
   }
 
-  private placeEnd(ref: PlaceRef, others: ResolvedPlace[], { net, o }: Context): End {
+  private pointEnd(ref: PlaceRef, { net, o }: Context): End {
     const stops: Endpoint = new Map();
     net.stops.forEach((s, i) => {
       const d = haversineMeters(ref.latitude, ref.longitude, s.lat, s.lon);
       if (d <= o.maxWalkM && net.stopRoutes[i]!.length) stops.set(i, [walkSeconds(d, o), walkMetres(d, o)]);
     });
-    return { ref, stops, others };
+    return { ref, stops };
   }
 
   /** Each destination's options, from shared searches. */

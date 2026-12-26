@@ -6,7 +6,6 @@ import { logRequestError } from "./lib/log.js";
 import type { RouteDeps } from "./routes/types.js";
 import { feedOptionsFromEnv, FeedStore } from "./services/feed/index.js";
 import { emptySnapshot, type LiveData } from "./services/live/types.js";
-import { PlaceService } from "./services/places.js";
 
 // Route modules, one import each (see routes/types.ts). Keep each under its own heading to avoid merge conflicts.
 // Stops and lines:
@@ -85,7 +84,7 @@ export function createApp(deps: AppDeps = {}) {
   const now = deps.now ?? Date.now;
   const feeds = deps.feeds ?? new FeedStore({ ...feedOptionsFromEnv(), now });
   const live = deps.live ?? { snapshot: async (at: number) => emptySnapshot(at) };
-  const routeDeps: RouteDeps = { feeds, now, places: new PlaceService(feeds, { now }), live };
+  const routeDeps: RouteDeps = { feeds, now, live };
 
   // Domain routes, one `app.route("/", xRoutes(routeDeps))` each, under its heading (see docs/plan.md).
   // Stops and lines:

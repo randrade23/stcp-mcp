@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { parseLatLon, PlaceService, placeFit } from "../src/services/places.js";
+import { parseLatLon } from "../src/services/places.js";
 import { lineSchedule } from "../src/services/schedule.js";
 import { standard } from "./helpers.js";
-import { FEED, fakeFetch, GEOCODER, geocoded, hit, testApp } from "./network-fixtures.js";
+import { FEED, testApp } from "./network-fixtures.js";
 
 beforeEach(() => void vi.spyOn(console, "error").mockImplementation(() => {}));
 afterEach(() => {
@@ -144,7 +144,7 @@ describe("lines", () => {
 
 describe("near", () => {
   it("coordinates: within the radius, nearest first, never sent anywhere", async () => {
-    const { get, web } = testApp();
+    const { get, requests } = testApp();
     const { body } = await get("/stops?near=41.1489,-8.6113");
     expect(body.place).toEqual({ name: "41.1489,-8.6113", latitude: 41.1489, longitude: -8.6113 });
     expect(body.stops.map((s: any) => [s.id, s.distanceM])).toEqual([
@@ -156,75 +156,61 @@ describe("near", () => {
     ]);
     // With a query as well, the better name first.
     expect(ids((await get("/stops?near=41.1489,-8.6113&query=trindade")).body)).toEqual(["TRD1"]);
-    expect(web.requests).toEqual([]);
+    expect(requests).toEqual([]);
   });
 
   it("a stop name shared by both sides of a road: their middle, and those poles first", async () => {
-    const { get, web } = testApp();
+    const { get, requests } = testApp();
     const { body } = await get("/stops?near=Av.%20Aliados");
     expect(body.place).toEqual({ name: "AV.ALIADOS", latitude: 41.149373, longitude: -8.61054, source: "stop", stopIds: ["1AL2", "AAL1", "AAL2"] });
     expect(ids(body).slice(0, 3).sort()).toEqual(["1AL2", "AAL1", "AAL2"]);
-    expect(web.requests).toEqual([]);
+    expect(requests).toEqual([]);
   });
 
-  it("refuses impossible coordinates without geocoding them", async () => {
-    const { get, web } = testApp();
+  it("refuses impossible coordinates", async () => {
+    const { get, requests } = testApp();
     expect(await get("/stops?near=141.1,-8.6")).toMatchObject({ status: 400, body: { error: { code: "INVALID_REQUEST" } } });
-    expect(web.requests).toEqual([]);
+    expect(requests).toEqual([]);
   });
 
-  it("a place: geocoded, kept to STCP's area, re-ranked, with accents restored", async () => {
-    const { get, web } = testApp({
-      [GEOCODER]: geocoded(
-        hit("Loja Capela Sao Bento", 41.1456, -8.6106, "Sé"),
-        hit("Capela Sao Bento", 38.71, -9.15, "Lisboa"), // outside
-        hit("Capela Sao Bento", 41.1455, -8.6104, "Sé"),
-      ),
-    });
-    const { body } = await get("/stops?near=Capela%20S%C3%A3o&radius=200");
-    expect(body.place).toEqual({ name: "Capela São Bento", area: "Sé", latitude: 41.1455, longitude: -8.6104 });
-    expect(body.otherPlaces).toEqual([{ name: "Loja Capela São Bento", area: "Sé", latitude: 41.1456, longitude: -8.6106 }]);
-    expect(names(body)).toEqual(["SÃO BENTO"]);
-    const sent = web.requests[0]!.searchParams;
-    expect(sent.get("text")).toBe("Capela São");
-    expect([...sent.keys()].sort()).toEqual(["numResults", "place", "placeBias", "text"]);
-    expect(sent.get("place")).toBe("41.2428,-8.6610"); // the middle of the stops, not anything of the caller's
-    await get("/stops?near=Capela%20S%C3%A3o");
-    expect(web.requests).toHaveLength(1); // cached
+  it("a stop id is that pole", async () => {
+    const { get, requests } = testApp();
+    const { body } = await get("/stops?near=aal1&radius=50");
+    expect(body.place).toEqual({ name: "AV.ALIADOS", latitude: 41.1489, longitude: -8.6113, source: "stop", stopId: "AAL1", stopIds: ["AAL1"] });
+    expect(ids(body)).toEqual(["AAL1"]);
+    expect(requests).toEqual([]);
   });
 
-  it("flags a partial match, and reports nothing found", async () => {
-    const partial = testApp({ [GEOCODER]: geocoded(hit("Rua Direita", 41.15, -8.61)) });
-    expect((await partial.get("/stops?near=Rua%20Torta")).body.place).toMatchObject({ name: "Rua Direita", partialMatch: true });
-    const none = testApp({ [GEOCODER]: geocoded(hit("Sintra", 38.8, -9.39)) });
-    expect(await none.get("/stops?near=Sintra")).toMatchObject({ status: 404, body: { error: { code: "PLACE_NOT_FOUND" } } });
+  it("a name used in places far apart: the candidates, never one of them", async () => {
+    const { get, requests } = testApp();
+    const { status, body } = await get("/stops?near=Igreja");
+    expect(status).toBe(409);
+    expect(body.error.code).toBe("STOP_AMBIGUOUS");
+    expect(body.error.details.candidates).toEqual([
+      { stopIds: ["IGR1"], name: "IGREJA", latitude: 41.188, longitude: -8.69, lines: ["ZC"] },
+      { stopIds: ["IGR2"], name: "IGREJA", latitude: 41.26, longitude: -8.62, lines: ["3M", "10M"] },
+    ]);
+    expect((await get("/stops?near=Igreja,%20Porto")).body.error.code).toBe("STOP_AMBIGUOUS");
+    expect(requests).toEqual([]);
   });
 
-  it("a geocoder that is down is a clear error, and is asked again", async () => {
-    const { get, web } = testApp({ [GEOCODER]: 503 });
-    for (let i = 0; i < 2; i++) {
-      expect(await get("/stops?near=Bolh%C3%A3o")).toMatchObject({
-        status: 502,
-        body: { error: { code: "UPSTREAM_ERROR", message: 'The place search service failed. Pass "lat,lon" instead.', details: { upstreamStatus: 503 } } },
+  it("any other text is refused, without repeating it, and asks nobody", async () => {
+    const { get, requests } = testApp();
+    for (const text of ["Capela Secreta", "Rua 5 de Outubro, 100", "Trindade, Gaia", "41.1496", "4000-285", "I am at 41.1496, -8.6109"]) {
+      const { status, body } = await get(`/stops?near=${encodeURIComponent(text)}`);
+      expect(status, text).toBe(404);
+      expect(body.error, text).toEqual({
+        code: "PLACE_NOT_FOUND",
+        message:
+          'Unknown place. This server accepts an exact stop name, a stop id or "lat,lon", not other place names or addresses. Search stop names with find_stops (query).',
       });
     }
-    expect(web.requests).toHaveLength(2);
-    for (const body of ["<html>", JSON.stringify({ data: null, error: "boom" })]) {
-      expect((await testApp({ [GEOCODER]: body }).get("/stops?near=x")).status).toBe(502);
-    }
+    expect((await get("/stops?near=ZZZ9")).body.error.code).toBe("STOP_NOT_FOUND");
+    expect(requests).toEqual([]);
   });
 
-  it("a geocoder that hangs times out", async () => {
-    const places = new PlaceService(standard(FEED).store(), { fetchImpl: fakeFetch({ [GEOCODER]: "hang" }).fetch, timeoutMs: 20 });
-    await expect(places.locate("Bolhão")).rejects.toMatchObject({ name: "TimeoutError" });
-  });
-
-  it("parses coordinates and ranks as unir-mcp does", () => {
+  it("parses coordinates", () => {
     expect(parseLatLon(" 41.15, -8.61 ")).toEqual({ latitude: 41.15, longitude: -8.61 });
     expect(parseLatLon("Trindade")).toBeNull();
-    const q = "universidade aveiro";
-    expect(placeFit({ name: "Universidade de Aveiro" }, q)).toBeGreaterThan(placeFit({ name: "Livraria da Universidade de Aveiro" }, q));
-    expect(placeFit({ name: "Universidade", area: "Aveiro" }, q)).toBe(99);
-    expect(placeFit({ name: "Universidade do Porto" }, q)).toBe(0);
   });
 });

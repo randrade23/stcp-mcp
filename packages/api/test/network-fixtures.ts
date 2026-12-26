@@ -1,4 +1,4 @@
-/** A small hand-written network and a fake geocoder. Nothing here reaches the network. */
+/** A small hand-written network. Nothing here reaches the network. */
 import { vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { feedZip, NOW, standard } from "./helpers.js";
@@ -61,31 +61,13 @@ export const FEED = feedZip({
   },
 });
 
-export const GEOCODER = "https://go.tmlmobilidade.pt/hub/api/v1/motis/geocode";
-export const hit = (name: string, lat: number, lon: number, area?: string) => ({ name, lat, lon, areas: area ? [{ name: area, default: true }] : [] });
-export const geocoded = (...data: ReturnType<typeof hit>[]) => JSON.stringify({ data, error: null, status_code: "200" });
-
-export type Reply = string | number | Error | "hang";
-
-/** A `fetch` that answers by URL (query string ignored) and records what it was asked. */
-export function fakeFetch(routes: Record<string, Reply>) {
-  const requests: URL[] = [];
-  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
-    const url = new URL(String(input));
-    requests.push(url);
-    const reply = routes[url.origin + url.pathname];
-    if (reply === "hang") return new Promise<Response>((_, reject) => init!.signal!.addEventListener("abort", () => reject(init!.signal!.reason as Error)));
-    if (reply instanceof Error) throw reply;
-    if (reply === undefined || typeof reply === "number") return new Response(null, { status: reply ?? 404 });
-    return new Response(reply);
-  }) as typeof fetch;
-  return { routes, requests, fetch: fetchImpl };
-}
-
-/** The app over the fixture feed, with the geocoder stubbed as the global `fetch`. */
-export function testApp(routes: Record<string, Reply> = {}, feed: Uint8Array = FEED, now: () => number = () => NOW) {
-  const web = fakeFetch(routes);
-  vi.stubGlobal("fetch", web.fetch);
+/** The app over the fixture feed, with every outgoing request recorded and refused. */
+export function testApp(feed: Uint8Array = FEED, now: () => number = () => NOW) {
+  const requests: string[] = [];
+  vi.stubGlobal("fetch", async (input: string | URL | Request) => {
+    requests.push(String(input));
+    throw new Error("no test reaches the network");
+  });
   const feeds = standard(feed);
   feeds.clock.now = now();
   const app = createApp({ feeds: feeds.store(), now });
@@ -93,5 +75,5 @@ export function testApp(routes: Record<string, Reply> = {}, feed: Uint8Array = F
     const res = await app.request(path);
     return { status: res.status, body: (await res.json()) as any };
   };
-  return { web, get, app };
+  return { requests, get, app };
 }

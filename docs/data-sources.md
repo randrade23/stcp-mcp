@@ -8,7 +8,6 @@ All checked live on 2026-12-22. None needs a key.
 | Vehicle positions | GTFS-RT over MQTT, `wss://mmt.portodigital.pt/websocket/` | none stated | yes, first choice |
 | Vehicle positions | [FIWARE NGSI v2](https://dadosabertos.cm-porto.pt/dataset/urban-platform-bus-location) | CC0 | yes, fallback |
 | Service changes | `https://stcp.pt/pt/alteracoes-de-servico` (HTML) | none stated | yes, alerts |
-| Place names | TML hub geocoder | | yes |
 | Stop ETAs, current timetable | `https://stcp.pt/api/...` | | **no**: `robots.txt` disallows `/api` |
 | Journeys, stop times | OpenTripPlanner, `https://otp.portodigital.pt/otp/gtfs/v1` | none stated | no: runs on the same zip, so equally out of date |
 
