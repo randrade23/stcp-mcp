@@ -7,6 +7,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { type ApiClient, ApiError } from "./api-client.js";
+import { compactDepartures } from "./compact.js";
 
 export type Register = McpServer["registerTool"];
 export type RegisterTools = (register: Register, api: ApiClient) => void;
@@ -116,8 +117,8 @@ export const registerTools: RegisterTools = (register, api) => {
         LIVE +
         " " +
         PARTIAL_LIVE +
-        " notSeenOnRoad counts timetabled trips left out because no bus is on them. Buses ending here are not listed " +
-        "(arrivalsOnly). Pass on notices. Errors TIMETABLE_NOT_PUBLISHED / TIMETABLE_UNAVAILABLE do not mean no service.",
+        " notSeenOnRoad counts timetabled trips left out because no bus is on them. A row without realtime is timetable " +
+        "only. Buses ending here are not listed. Pass on notices. Errors TIMETABLE_NOT_PUBLISHED / TIMETABLE_UNAVAILABLE do not mean no service.",
       inputSchema: {
         stop: z.string().min(1).describe(STOP),
         date,
@@ -127,7 +128,8 @@ export const registerTools: RegisterTools = (register, api) => {
       },
       annotations: readOnly,
     },
-    (a) => run(() => api.get(`/stops/${seg(a.stop)}/departures`, { date: a.date, after: a.after, line: a.line, limit: a.limit })),
+    (a) =>
+      run(async () => compactDepartures(await api.get(`/stops/${seg(a.stop)}/departures`, { date: a.date, after: a.after, line: a.line, limit: a.limit }))),
   );
 
   register(
