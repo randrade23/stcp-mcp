@@ -185,6 +185,11 @@ export class Timetable {
     return date >= this.validFrom && date <= this.validUntil;
   }
 
+  /** The day of this timetable that stands in for a date after its end (see stand-in.ts), if there is one. */
+  standInFor(date: IsoDate): IsoDate | null {
+    return date > this.validUntil ? standInDay(date, this.validFrom, this.validUntil, (d) => this.calendar.on(d)) : null;
+  }
+
   /**
    * Service ids running on a date. After the timetable's end: those of the day that
    * stands in for it (see stand-in.ts), which only `FeedStore.standIn` may answer with. Empty before its start.
@@ -192,9 +197,8 @@ export class Timetable {
   servicesOn(date: IsoDate): ReadonlySet<string> {
     let s = this.servicesByDate.get(date);
     if (!s) {
-      const on = (d: IsoDate) => this.calendar.on(d);
-      const day = this.covers(date) ? date : date > this.validUntil ? standInDay(date, this.validFrom, this.validUntil, on) : null;
-      s = day ? on(day) : new Set();
+      const day = this.covers(date) ? date : this.standInFor(date);
+      s = day ? this.calendar.on(day) : new Set();
       if (this.servicesByDate.size >= 32) this.servicesByDate.delete(this.servicesByDate.keys().next().value!);
       this.servicesByDate.set(date, s);
     }

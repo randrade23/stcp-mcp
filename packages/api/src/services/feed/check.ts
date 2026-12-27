@@ -38,6 +38,9 @@ export interface CheckResult {
   summary: string;
 }
 
+/** Uncovered days listed with the old day that stands in for them. */
+const STAND_INS_LISTED = 7;
+
 /** Loads every source with the API's own code: discovery and parsing must work, with enough days left and the same schema. */
 export async function checkFeeds(options: FeedStoreOptions = {}, expected = EXPECTED_SCHEMA): Promise<CheckResult> {
   const now = options.now ?? Date.now;
@@ -71,6 +74,14 @@ export async function checkFeeds(options: FeedStoreOptions = {}, expected = EXPE
   lines.push("", "| source | published | valid | stops | lines | trips |", "|---|---|---|---|---|---|");
   for (const { feed: f, timetable: t } of loaded) {
     lines.push(`| ${f.source} | ${f.publishedAt} | ${f.validFrom} to ${f.validUntil} | ${t.stops.length} | ${t.lines.length} | ${t.trips.length} |`);
+  }
+  // For a person to judge: these days do not count above.
+  lines.push("", "First days with no timetable, and what stands in:", "", "| date | answered as | services | trips |", "|---|---|---|---|");
+  for (let i = 0; i < STAND_INS_LISTED; i++) {
+    const date = addDays(today, days + i);
+    const t = store.standIn(date)?.timetable;
+    const services = t ? [...t.servicesOn(date)].sort().join(", ").replaceAll("|", "\\|") : "";
+    lines.push(t ? `| ${date} | ${t.standInFor(date)} | ${services} | ${t.tripsOn(date).length} |` : `| ${date} | nothing | | |`);
   }
   for (const { feed: f } of loaded) if (f.warnings.length) lines.push("", `Warnings (${f.source}):`, ...f.warnings.map((w) => `- ${w}`));
   return { ok, reason, summary: `${lines.join("\n")}\n` };

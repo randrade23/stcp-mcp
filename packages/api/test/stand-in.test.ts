@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApp } from "../src/app.js";
 import { isHoliday } from "../src/lib/holidays.js";
 import { addDays } from "../src/lib/time.js";
+import { checkFeeds } from "../src/services/feed/index.js";
 import { standInDay } from "../src/services/feed/stand-in.js";
 import { type Fake, feedFiles, feedZip, NEWEST, standard } from "./helpers.js";
 
@@ -97,6 +98,17 @@ describe("after the timetable's last day", () => {
     const old = setup("2027-01-02T12:00:00Z").store;
     await old.forDate("2027-01-04");
     expect(old.peek("2027-01-04")).toBeNull();
+  });
+
+  it("is listed by the feed check, which does not count it", async () => {
+    const fake = standard(current);
+    fake.clock.now = Date.parse("2026-12-30T12:00:00Z");
+    const { ok, reason, summary } = await checkFeeds({ fetchImpl: fake.fetch, now: () => fake.clock.now });
+    expect(ok).toBe(false);
+    expect(reason).toContain("only 2 days");
+    expect(summary).toContain("| 2027-01-01 | 2026-12-27 | ADF | 2 |\n| 2027-01-02 | 2026-12-26 | AS | 1 |");
+    expect(summary).toContain("| 2027-01-04 | 2026-12-28 | AU, BexpU | 4 |");
+    expect(summary).not.toContain("2027-01-08");
   });
 
   it("stops a month after the timetable's end", async () => {
