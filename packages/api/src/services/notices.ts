@@ -10,7 +10,6 @@
  */
 import { addDays, DAY_START, isLisbonDateTime, lisbonToEpoch, serviceDayStart } from "../lib/time.js";
 import { NOTICES } from "./notices-data.js";
-import type { FeedForDate } from "./feed/store.js";
 import type { IsoDate, Trip } from "./feed/types.js";
 
 /**
@@ -55,8 +54,8 @@ export interface Notice {
   rules?: readonly NoticeRule[];
 }
 
-/** What answers carry. Our own remark on the timetable has no source. */
-export type NoticeRef = Pick<Notice, "text"> & Partial<Pick<Notice, "sourceUrl" | "publishedAt">>;
+/** What answers carry. */
+export type NoticeRef = Pick<Notice, "text" | "sourceUrl" | "publishedAt">;
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME = /^([0-3]\d|4[0-7]):[0-5]\d$/;
@@ -172,17 +171,8 @@ export function noticesFor(dates: Iterable<IsoDate>, now: number): NoticeRef[] {
   return NOTICES.filter((n) => current.has(n) || n.rules?.some((r) => all.some((d) => d >= r.from && d <= r.until))).map(({ text, sourceUrl, publishedAt }) => ({ text, sourceUrl, publishedAt }));
 }
 
-/** Said when the last timetable stands in for one that is not out: `FeedStore.standIn`. Our words, not the operator's. */
-const unconfirmed = (validUntil: IsoDate) =>
-  `Ainda não encontrámos um horário da STCP para este dia. As horas indicadas são do último horário publicado, válido até ${LONG_DATE.format(new Date(validUntil))}, e não estão confirmadas.`;
-const LONG_DATE = new Intl.DateTimeFormat("pt-PT", { dateStyle: "long", timeZone: "UTC" });
-
-/**
- * `{notices: [...]}` when there is one, else nothing: spread it into an answer. `days` are the timetables the answer may
- * rest on: when one of these dates has only an unconfirmed one, the notices say so, last.
- */
-export function noticeField(dates: readonly IsoDate[], now: number, days: readonly FeedForDate[] = []): { notices?: NoticeRef[] } {
-  const standIn = days.find((d) => d.feed.confirmed === false && dates.includes(d.date));
-  const notices = [...noticesFor(dates, now), ...(standIn ? [{ text: unconfirmed(standIn.feed.validUntil) }] : [])];
+/** `{notices: [...]}` when there is one, else nothing: spread it into an answer. */
+export function noticeField(dates: Iterable<IsoDate>, now: number): { notices?: NoticeRef[] } {
+  const notices = noticesFor(dates, now);
   return notices.length ? { notices } : {};
 }

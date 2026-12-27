@@ -232,7 +232,7 @@ export async function departureBoard(feeds: FeedStore, live: LiveData, stopId: s
     truncated: departing.length > limit,
     unmatchedRealtime,
     ...(days.previous === null ? { earlyDeparturesMayBeMissing: true } : {}),
-    ...noticeField([date, ...(afterEpoch < lisbonToEpoch(date, "04:00") ? [addDays(date, -1)] : []), ...departures.map((d) => d.serviceDate)], opts.now, days.previous ? [days.current, days.previous] : [days.current]),
+    ...noticeField([date, ...(afterEpoch < lisbonToEpoch(date, "04:00") ? [addDays(date, -1)] : []), ...departures.map((d) => d.serviceDate)], opts.now),
   };
 }
 

@@ -139,7 +139,7 @@ function detail(day: FeedForDate, date: string, snap: LiveSnapshot | null, now: 
     stops,
     unreliableEtasIgnored: 0,
     timetable: timetableRef(day.feed, matches),
-    ...noticeField([...new Set([serviceDate, ...(now < lisbonToEpoch(serviceDate, "04:00") ? [addDays(serviceDate, -1)] : [])])], now, [day]),
+    ...noticeField([...new Set([serviceDate, ...(now < lisbonToEpoch(serviceDate, "04:00") ? [addDays(serviceDate, -1)] : [])])], now),
   };
 }
 

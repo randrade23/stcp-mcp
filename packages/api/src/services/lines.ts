@@ -79,6 +79,6 @@ export class LineService {
       };
     });
     directions.sort((a, b) => a.direction - b.direction || cmp(a.patternId, b.patternId));
-    return { line: lineInfo(t, line), date, timetable: found ? timetableRef(feed) : null, ...noticeField([date], this.now(), found ? [found] : []), directions };
+    return { line: lineInfo(t, line), date, timetable: found ? timetableRef(feed) : null, ...noticeField([date], this.now()), directions };
   }
 }

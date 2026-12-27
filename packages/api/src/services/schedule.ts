@@ -40,6 +40,13 @@ export function timetableRef(f: FeedMeta, matchesLiveService: boolean | null = n
   return { source, validFrom, validUntil, publishedAt, version, ...(confirmed === false ? { confirmed } : {}), matchesLiveService, ...(matchesLiveService === false ? { note: MISMATCH_NOTE } : {}) };
 }
 
+/**
+ * The feed of an answer about several service dates: unconfirmed when it only stands in on any of them, such as a ride
+ * after midnight on its last day.
+ */
+export const feedOver = (current: FeedForDate, dates: readonly string[], days: readonly (FeedForDate | null | undefined)[]): FeedMeta =>
+  days.some((d) => d?.feed.confirmed === false && d.timetable === current.timetable && dates.includes(d.date)) ? { ...current.feed, confirmed: false } : current.feed;
+
 /** A line's patterns, by direction, longest first. */
 export const patternsOf = (t: Timetable, lineId: string) => t.patterns.filter((p) => p.lineId === lineId);
 
@@ -132,8 +139,7 @@ export interface ScheduleOptions {
 }
 
 export async function lineSchedule(feeds: FeedStore, lineInput: string, date: string, opts: ScheduleOptions) {
-  const day = await feeds.forDate(date);
-  const { timetable: t, feed } = day;
+  const { timetable: t, feed } = await feeds.forDate(date);
   const line = requireLine(lineInput, t);
   const stop = opts.stop === undefined ? undefined : requireStop(opts.stop, t);
   if (stop && !lineAtStop(t, line.id, stop.id)) throw lineNotAtStop(line, stop);
@@ -171,7 +177,7 @@ export async function lineSchedule(feeds: FeedStore, lineInput: string, date: st
         },
       ];
     });
-  return { line: lineInfo(t, line), date, timetable: timetableRef(feed, matches), ...noticeField([date], opts.now, [day]), directions };
+  return { line: lineInfo(t, line), date, timetable: timetableRef(feed, matches), ...noticeField([date], opts.now), directions };
 }
 
 type Schedule = Awaited<ReturnType<typeof lineSchedule>>;

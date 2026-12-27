@@ -21,7 +21,6 @@ afterEach(() => vi.restoreAllMocks());
 
 const current = feedZip();
 const nextYear = feedZip({ mark: "2027", from: "2027-01-04", until: "2027-03-31", mtime: "2027-01-03T10:00:00" });
-const WARNING = "Ainda não encontrámos um horário da STCP para este dia. As horas indicadas são do último horário publicado, válido até 31 de dezembro de 2026, e não estão confirmadas.";
 
 function setup(at: string, fake: Fake = standard(current)) {
   fake.clock.now = Date.parse(at);
@@ -46,13 +45,13 @@ describe("after the timetable's last day", () => {
     expect(trips((await get(board("2027-01-04"))).body)).toEqual(["AU1", "BX1", "AU2"]);
   });
 
-  it("says so on every answer with times, after what the operator announced", async () => {
+  it("says so on every answer with times, next to what the operator announced", async () => {
     const { get } = setup("2026-12-30T12:00:00Z");
     for (const path of [board("2027-01-04"), "/lines/A?date=2027-01-04", "/lines/A/schedule?date=2027-01-04", "/trips/AU1?date=2027-01-04", "/plan?from=S1&to=S3&date=2027-01-04&after=06:00"]) {
       const { status, body } = await get(path);
       expect(status, path).toBe(200);
       expect(body.timetable, path).toMatchObject({ source: "portal", validUntil: "2026-12-31", confirmed: false });
-      expect(texts(body), path).toEqual(["Greve.", WARNING]);
+      expect(texts(body), path).toEqual(["Greve."]);
     }
   });
 
@@ -69,9 +68,9 @@ describe("after the timetable's last day", () => {
     await store.refresh();
     const ride = (body: any) => body.itineraries.flatMap((i: any) => i.legs.map((l: any) => l.serviceDate));
     const late = (await get("/plan?from=S1&to=S3&date=2026-12-31&after=23:55")).body;
-    expect([ride(late), texts(late)]).toEqual([["2027-01-01"], [WARNING]]);
-    const evening = (await get("/plan?from=S1&to=S3&date=2026-12-31&after=22:00")).body;
-    expect([ride(evening), texts(evening)]).toEqual([["2026-12-31"], []]);
+    expect([ride(late), late.timetable.confirmed]).toEqual([["2027-01-01"], false]);
+    const evening = (await get("/plan?from=S1&to=S3&date=2026-12-31&after=22:00&limit=1")).body;
+    expect([ride(evening), evening.timetable.confirmed]).toEqual([["2026-12-31"], undefined]);
   });
 
   it("gives way to a timetable that covers the date, and keeps standing in until that one starts", async () => {

@@ -5,7 +5,7 @@ import { lineNameOf, liveAt } from "../departures.js";
 import { type FeedForDate, type FeedStore, serviceDays, type Stop, type Timetable } from "../feed/index.js";
 import type { LiveData } from "../live/types.js";
 import { noticeField, type NoticeRef } from "../notices.js";
-import { type TimetableRef, timetableRef } from "../schedule.js";
+import { feedOver, type TimetableRef, timetableRef } from "../schedule.js";
 import { middle, resolvePlace } from "../places.js";
 import { findBackups } from "./backups.js";
 import { arrAt, buildNetwork, depAt, type Network, type NetworkFeeds, walkMetres, walkSeconds, type WalkModel } from "./network.js";
@@ -176,6 +176,7 @@ interface Context {
   t0: number;
   date: string;
   current: Timetable;
+  day: FeedForDate;
   /** The timetables of the day before, the date itself and the day after, as far as there are any. */
   days: FeedForDate[];
   matches: boolean | null;
@@ -304,6 +305,7 @@ export class PlannerService {
       t0,
       date: req.date,
       current: days.current.timetable,
+      day: days.current,
       days: [days.previous, days.current, next].filter((d) => d !== null),
       matches,
       basis: {
@@ -390,7 +392,8 @@ const closer = (o: PlannerOptions, from: End, dests: End[]): CloserRule & { orig
 function header(c: Context, itineraries: Itinerary[]) {
   const ridden = itineraries.flatMap((it) => it.legs.flatMap((l) => (l.mode === "bus" ? [l.serviceDate] : [])));
   const evening = c.t0 * 1000 < lisbonToEpoch(c.date, "04:00") ? [addDays(c.date, -1)] : [];
-  return { ...c.basis, ...noticeField([c.date, ...evening, ...ridden], c.now, c.days) };
+  const timetable = timetableRef(feedOver(c.day, [c.date, ...ridden], c.days), c.matches);
+  return { ...c.basis, timetable, ...noticeField([c.date, ...evening, ...ridden], c.now) };
 }
 
 const noJourneyNote = (o: PlannerOptions) =>
