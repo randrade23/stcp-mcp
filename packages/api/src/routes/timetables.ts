@@ -35,7 +35,7 @@ export function timetableRoutes({ feeds, now, live }: RouteDeps) {
     const t = now();
     const day = dateParam(q.date, t);
     const matchesLiveService = day === lisbonNow(t).date ? (await liveAt(live, t)).matchesTimetable : null;
-    const schedule = await lineSchedule(feeds, c.req.param("line"), day, { direction: q.direction, stop: q.stop, matchesLiveService });
+    const schedule = await lineSchedule(feeds, c.req.param("line"), day, { direction: q.direction, stop: q.stop, matchesLiveService, now: t });
     return c.json(q.compact === "1" ? compactSchedule(schedule) : schedule);
   });
 
