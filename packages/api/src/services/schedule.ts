@@ -122,13 +122,14 @@ export function notRunningReason(t: Timetable, lineId: string, date: string) {
 }
 
 export interface ScheduleOptions {
+  now: number;
   direction?: 0 | 1;
   stop?: string;
   /** Today's answer from the live layer; false marks every time uncertain. */
   matchesLiveService?: boolean | null;
 }
 
-export async function lineSchedule(feeds: FeedStore, lineInput: string, date: string, opts: ScheduleOptions = {}) {
+export async function lineSchedule(feeds: FeedStore, lineInput: string, date: string, opts: ScheduleOptions) {
   const { timetable: t, feed } = await feeds.forDate(date);
   const line = requireLine(lineInput, t);
   const stop = opts.stop === undefined ? undefined : requireStop(opts.stop, t);
@@ -167,7 +168,7 @@ export async function lineSchedule(feeds: FeedStore, lineInput: string, date: st
         },
       ];
     });
-  return { line: lineInfo(t, line), date, timetable: timetableRef(feed, matches), ...noticeField([date]), directions };
+  return { line: lineInfo(t, line), date, timetable: timetableRef(feed, matches), ...noticeField([date], opts.now), directions };
 }
 
 type Schedule = Awaited<ReturnType<typeof lineSchedule>>;

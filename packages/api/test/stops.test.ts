@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseLatLon } from "../src/services/places.js";
 import { lineSchedule } from "../src/services/schedule.js";
-import { standard } from "./helpers.js";
+import { NOW, standard } from "./helpers.js";
 import { FEED, testApp } from "./network-fixtures.js";
 
 beforeEach(() => void vi.spyOn(console, "error").mockImplementation(() => {}));
@@ -136,7 +136,7 @@ describe("lines", () => {
 
   it("marks every time uncertain when the buses run another timetable", async () => {
     const feeds = standard(FEED).store();
-    const s = await lineSchedule(feeds, "200", "2026-12-21", { matchesLiveService: false });
+    const s = await lineSchedule(feeds, "200", "2026-12-21", { matchesLiveService: false, now: NOW });
     expect(s.timetable).toMatchObject({ matchesLiveService: false, note: expect.stringMatching(/different timetable/) });
     expect(s.directions.flatMap((d) => d.trips).every((x) => x.uncertain)).toBe(true);
   });

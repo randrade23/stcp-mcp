@@ -58,7 +58,7 @@ export async function tripDetail(feeds: FeedStore, live: LiveData, tripId: strin
       { tripId, date },
     );
   }
-  const notices = noticesFor([date]);
+  const notices = noticesFor([date], opts.now);
   throw notFound("TRIP_NOT_RUNNING", `This trip does not run on ${date}.`, {
     tripId,
     date,
@@ -139,7 +139,7 @@ function detail(day: FeedForDate, date: string, snap: LiveSnapshot | null, now: 
     stops,
     unreliableEtasIgnored: 0,
     timetable: timetableRef(day.feed, matches),
-    ...noticeField([...new Set([serviceDate, ...(now < lisbonToEpoch(serviceDate, "04:00") ? [addDays(serviceDate, -1)] : [])])]),
+    ...noticeField([...new Set([serviceDate, ...(now < lisbonToEpoch(serviceDate, "04:00") ? [addDays(serviceDate, -1)] : [])])], now),
   };
 }
 

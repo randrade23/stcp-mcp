@@ -170,6 +170,7 @@ interface End {
 }
 
 interface Context {
+  now: number;
   o: PlannerOptions;
   net: Network;
   t0: number;
@@ -294,6 +295,7 @@ export class PlannerService {
       }
     }
     return {
+      now,
       o,
       net,
       t0,
@@ -384,7 +386,7 @@ const closer = (o: PlannerOptions, from: End, dests: End[]): CloserRule & { orig
 function header(c: Context, itineraries: Itinerary[]) {
   const ridden = itineraries.flatMap((it) => it.legs.flatMap((l) => (l.mode === "bus" ? [l.serviceDate] : [])));
   const evening = c.t0 * 1000 < lisbonToEpoch(c.date, "04:00") ? [addDays(c.date, -1)] : [];
-  return { ...c.basis, ...noticeField([c.date, ...evening, ...ridden]) };
+  return { ...c.basis, ...noticeField([c.date, ...evening, ...ridden], c.now) };
 }
 
 const noJourneyNote = (o: PlannerOptions) =>

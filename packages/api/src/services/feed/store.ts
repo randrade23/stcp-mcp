@@ -3,6 +3,7 @@ import { logFeedError } from "../../lib/log.js";
 import { cmp } from "../../lib/text.js";
 import { addDays, lisbonNow } from "../../lib/time.js";
 import { CKAN_PACKAGE, DEFAULT_CKAN_URL, portalZips } from "./discovery.js";
+import { noticesFor } from "../notices.js";
 import { digestOf, FeedDisk, type SavedFeed } from "./disk.js";
 import { safeGet } from "./http.js";
 import { parseFeedAsync } from "./parse.js";
@@ -203,14 +204,18 @@ export class FeedStore {
     const unknown = portal.checkedAt === null || errors.length > 0;
 
     const feeds = this.loaded().map(({ feed }) => ({ source: feed.source, validFrom: feed.validFrom, validUntil: feed.validUntil }));
+    // What is announced for a day matters most when there is no timetable to show for it.
+    const notices = noticesFor([date], this.now());
+    const why = notices.map((n) => ` ${n.text}`).join("");
     const details = {
       date,
+      ...(notices.length ? { notices } : {}),
       ...(feeds.length ? { validFrom: feeds.map((f) => f.validFrom).sort()[0], validUntil: feeds.map((f) => f.validUntil).sort().at(-1), feeds } : {}),
       ...(errors.length ? { sourcesUnavailable: errors } : {}),
     };
     return unknown
-      ? new AppError(503, "TIMETABLE_UNAVAILABLE", `The STCP timetable for ${date} could not be fetched. It may well be published: try again later.`, details)
-      : new AppError(422, "TIMETABLE_NOT_PUBLISHED", `No STCP timetable is published for ${date}.`, details);
+      ? new AppError(503, "TIMETABLE_UNAVAILABLE", `The STCP timetable for ${date} could not be fetched. It may well be published: try again later.${why}`, details)
+      : new AppError(422, "TIMETABLE_NOT_PUBLISHED", `No STCP timetable is published for ${date}.${why}`, details);
   }
 
   private newer(a: Entry, b: Entry): number {

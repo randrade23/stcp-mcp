@@ -1,7 +1,10 @@
 /**
- * The operator's announcements of special service days that the timetable feed may not reflect. Reviewed by hand. To
- * add one: give the announcement's page as `sourceUrl`, say it in our own words in `text` (never copied), and add a
- * rule only for what the published timetable can contradict.
+ * What riders must know and the timetable feed may not reflect: special service days, strikes, closures. Reviewed by
+ * hand. To add one: give the announcement's page as `sourceUrl` and say it in our own words in `text` (never copied,
+ * at most 500 characters: transportai cuts longer ones). Then give a `period` for anything that lasts from one moment
+ * to another: it shows until it ends and then disappears by itself, with nothing to deploy. Its `uncertain: true` marks
+ * the calls inside it as ones that may not happen (`lines` limits that to some lines). Add `rules` only for what the
+ * published timetable can contradict.
  */
 import type { Notice } from "./notices.js";
 

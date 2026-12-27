@@ -122,7 +122,7 @@ The MCP server's `get_departures` answer is compact: no internal ids, line colou
 - A **line** is the number painted on the bus (`200`, `3M`, `ZC`).
 - `date` is `YYYY-MM-DD`, `today` or `tomorrow`; `after` is `HH:mm`. Both are Portugal local time.
 - `TIMETABLE_NOT_PUBLISHED` means no timetable is published for that date, `TIMETABLE_UNAVAILABLE` that it could not be fetched. Neither means there is no service.
-- `notices` carry announced special service (e.g. holidays): they override what the usual timetable suggests.
+- `notices` carry announced special service (e.g. holidays, a strike): they override what the usual timetable suggests. They are listed by hand in `packages/api/src/services/notices-data.ts`; one with a `period` disappears by itself when it ends. When a date has no timetable, the error carries its notices too.
 
 ## Live data and its limits
 

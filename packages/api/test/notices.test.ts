@@ -5,7 +5,7 @@ import { parseFeed, type Timetable } from "../src/services/feed/index.js";
 import { NOTICES } from "../src/services/notices-data.js";
 import { isRemoved, type Notice, noticeField, noticesFor, uncertainFlag, uncertainFrom, validateNotices } from "../src/services/notices.js";
 import { lineSchedule } from "../src/services/schedule.js";
-import { feedZip, standard } from "./helpers.js";
+import { feedZip, NOW, standard } from "./helpers.js";
 
 const csv = (...rows: string[]) => `${rows.join("\n")}\n`;
 const SCHOOL = "UTIL ESCOLAR:FLUXO 3 20261210";
@@ -99,12 +99,12 @@ describe("24 and 25 December", () => {
 
 describe("what answers carry", () => {
   it("gives the notice for the dates it is about", () => {
-    expect(noticesFor(["2026-12-15", "2026-12-16"])).toEqual([REF]);
-    expect(noticeField(["2027-01-05"])).toEqual({});
+    expect(noticesFor(["2026-12-15", "2026-12-16"], NOW)).toEqual([REF]);
+    expect(noticeField(["2027-01-05"], NOW)).toEqual({});
   });
 
   it("is on the line schedule, with the times it affects", async () => {
-    const s = await lineSchedule(standard(zip).store(), "200", "2026-12-16");
+    const s = await lineSchedule(standard(zip).store(), "200", "2026-12-16", { now: NOW });
     expect(s.notices).toEqual([REF]);
     expect(s.directions[0]!.trips.every((x) => x.uncertain)).toBe(true);
   });

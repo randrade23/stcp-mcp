@@ -70,6 +70,6 @@ export async function vehicleList(feeds: FeedStore, live: LiveData, opts: { line
     unknownStops: selected.filter((r) => r.fix.stopId && !t.stop(r.fix.stopId)).length,
     ...realtimeFields(snap),
     timetable: timetableRef(feed, snap.matchesTimetable),
-    ...noticeField([lisbonNow(now).date]),
+    ...noticeField([lisbonNow(now).date], now),
   };
 }
