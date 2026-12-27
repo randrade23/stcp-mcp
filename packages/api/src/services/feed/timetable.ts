@@ -1,6 +1,7 @@
 import { cmp, normalize } from "../../lib/text.js";
 import { haversineMeters } from "../../lib/geo.js";
 import type { ServiceCalendar } from "./calendar.js";
+import { standInDay } from "./stand-in.js";
 import type { Call, Fare, IsoDate, Line, Pattern, Stop, Transfer, Trip } from "./types.js";
 
 export interface TimetableData {
@@ -184,11 +185,16 @@ export class Timetable {
     return date >= this.validFrom && date <= this.validUntil;
   }
 
-  /** Service ids running on a date; empty outside the range. */
+  /**
+   * Service ids running on a date. After the timetable's end: those of the day that
+   * stands in for it (see stand-in.ts), which only `FeedStore.standIn` may answer with. Empty before its start.
+   */
   servicesOn(date: IsoDate): ReadonlySet<string> {
     let s = this.servicesByDate.get(date);
     if (!s) {
-      s = this.covers(date) ? this.calendar.on(date) : new Set();
+      const on = (d: IsoDate) => this.calendar.on(d);
+      const day = this.covers(date) ? date : date > this.validUntil ? standInDay(date, this.validFrom, this.validUntil, on) : null;
+      s = day ? on(day) : new Set();
       if (this.servicesByDate.size >= 32) this.servicesByDate.delete(this.servicesByDate.keys().next().value!);
       this.servicesByDate.set(date, s);
     }

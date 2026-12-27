@@ -99,4 +99,6 @@ export interface FeedMeta {
   /** feed_info.feed_version */
   readonly version: string | null;
   readonly warnings: readonly string[];
+  /** Set when this timetable ended before the date it answers for and only stands in: see `FeedStore.standIn`. */
+  readonly confirmed?: false;
 }

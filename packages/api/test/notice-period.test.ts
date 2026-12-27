@@ -22,8 +22,8 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 /** The feed ends on 31 December 2026, S1 06:01 -> S3 06:05, S1 23:50 -> S3 00:10; Bx 06:30 -> 06:38. */
-function setup(at: string) {
-  const fake = standard(feedZip());
+function setup(at: string, until?: string) {
+  const fake = standard(feedZip({ until }));
   fake.clock.now = Date.parse(at);
   const app = createApp({ feeds: fake.store(), now: () => fake.clock.now });
   return async (path: string) => {
@@ -74,7 +74,7 @@ describe("a notice with a period", () => {
   });
 
   it("is on the error when the day has no timetable", async () => {
-    const get = setup("2026-12-31T12:00:00Z");
+    const get = setup("2026-12-31T12:00:00Z", "2026-11-25");
     for (const [date, text] of [["2027-01-01", "Greve total."], ["2027-01-02", "Greve parcial."], ["2027-01-08", "Greve parcial."]] as const) {
       const { status, body } = await get(board(date));
       expect([status, body.error.code], date).toEqual([422, "TIMETABLE_NOT_PUBLISHED"]);

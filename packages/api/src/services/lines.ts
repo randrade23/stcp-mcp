@@ -59,7 +59,7 @@ export class LineService {
     const line = requireLine(id, t);
     const directions = patternsOf(t, line.id).map((p) => {
       const dates = serviceDates(t, p);
-      const tripsOnDate = p.trips.filter((trip) => t.runsOn(trip, date)).length;
+      const tripsOnDate = found ? p.trips.filter((trip) => t.runsOn(trip, date)).length : 0;
       return {
         patternId: p.id,
         direction: p.direction,
@@ -68,7 +68,7 @@ export class LineService {
         tripsOnDate,
         firstServiceDate: dates[0] ?? null,
         lastServiceDate: dates.at(-1) ?? null,
-        nextServiceDate: dates.find((d) => d >= date) ?? null,
+        nextServiceDate: dates.find((d) => d >= date) ?? (tripsOnDate > 0 ? date : null),
         stops: p.stopIds.map((stopId, i) => ({
           sequence: p.sequences?.[i] ?? i + 1,
           stopId,
@@ -79,6 +79,6 @@ export class LineService {
       };
     });
     directions.sort((a, b) => a.direction - b.direction || cmp(a.patternId, b.patternId));
-    return { line: lineInfo(t, line), date, timetable: found ? timetableRef(feed) : null, ...noticeField([date], this.now()), directions };
+    return { line: lineInfo(t, line), date, timetable: found ? timetableRef(feed) : null, ...noticeField([date], this.now(), found ? [found] : []), directions };
   }
 }

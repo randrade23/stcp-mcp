@@ -116,6 +116,7 @@ export function feedStore(...zips: Uint8Array[]): FeedStore {
   };
   return {
     peek,
+    standIn: () => null,
     forDate: async (date: string) => {
       const f = peek(date);
       if (f) return f;

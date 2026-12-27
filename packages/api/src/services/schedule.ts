@@ -25,6 +25,8 @@ export interface TimetableRef {
   validUntil: string;
   publishedAt: string | null;
   version: string | null;
+  /** Only when false: it ended before the date asked for, so the operator has not confirmed these times. */
+  confirmed?: false;
   /** Whether the buses on the road run this timetable; null when not known (no live data, or not today). */
   matchesLiveService: boolean | null;
   /** Present when `matchesLiveService` is false. */
@@ -34,8 +36,8 @@ export interface TimetableRef {
 export const MISMATCH_NOTE = "The buses are running a different timetable from the published one, so times without live data may be wrong.";
 
 export function timetableRef(f: FeedMeta, matchesLiveService: boolean | null = null): TimetableRef {
-  const { source, validFrom, validUntil, publishedAt, version } = f;
-  return { source, validFrom, validUntil, publishedAt, version, matchesLiveService, ...(matchesLiveService === false ? { note: MISMATCH_NOTE } : {}) };
+  const { source, validFrom, validUntil, publishedAt, version, confirmed } = f;
+  return { source, validFrom, validUntil, publishedAt, version, ...(confirmed === false ? { confirmed } : {}), matchesLiveService, ...(matchesLiveService === false ? { note: MISMATCH_NOTE } : {}) };
 }
 
 /** A line's patterns, by direction, longest first. */
@@ -130,7 +132,8 @@ export interface ScheduleOptions {
 }
 
 export async function lineSchedule(feeds: FeedStore, lineInput: string, date: string, opts: ScheduleOptions) {
-  const { timetable: t, feed } = await feeds.forDate(date);
+  const day = await feeds.forDate(date);
+  const { timetable: t, feed } = day;
   const line = requireLine(lineInput, t);
   const stop = opts.stop === undefined ? undefined : requireStop(opts.stop, t);
   if (stop && !lineAtStop(t, line.id, stop.id)) throw lineNotAtStop(line, stop);
@@ -168,7 +171,7 @@ export async function lineSchedule(feeds: FeedStore, lineInput: string, date: st
         },
       ];
     });
-  return { line: lineInfo(t, line), date, timetable: timetableRef(feed, matches), ...noticeField([date], opts.now), directions };
+  return { line: lineInfo(t, line), date, timetable: timetableRef(feed, matches), ...noticeField([date], opts.now, [day]), directions };
 }
 
 type Schedule = Awaited<ReturnType<typeof lineSchedule>>;
