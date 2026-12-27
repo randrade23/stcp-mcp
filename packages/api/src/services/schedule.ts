@@ -25,6 +25,8 @@ export interface TimetableRef {
   validUntil: string;
   publishedAt: string | null;
   version: string | null;
+  /** Only when false: it ended before the date asked for, so the operator has not confirmed these times. */
+  confirmed?: false;
   /** Whether the buses on the road run this timetable; null when not known (no live data, or not today). */
   matchesLiveService: boolean | null;
   /** Present when `matchesLiveService` is false. */
@@ -34,9 +36,16 @@ export interface TimetableRef {
 export const MISMATCH_NOTE = "The buses are running a different timetable from the published one, so times without live data may be wrong.";
 
 export function timetableRef(f: FeedMeta, matchesLiveService: boolean | null = null): TimetableRef {
-  const { source, validFrom, validUntil, publishedAt, version } = f;
-  return { source, validFrom, validUntil, publishedAt, version, matchesLiveService, ...(matchesLiveService === false ? { note: MISMATCH_NOTE } : {}) };
+  const { source, validFrom, validUntil, publishedAt, version, confirmed } = f;
+  return { source, validFrom, validUntil, publishedAt, version, ...(confirmed === false ? { confirmed } : {}), matchesLiveService, ...(matchesLiveService === false ? { note: MISMATCH_NOTE } : {}) };
 }
+
+/**
+ * The feed of an answer about several service dates: unconfirmed when it only stands in on any of them, such as a ride
+ * after midnight on its last day.
+ */
+export const feedOver = (current: FeedForDate, dates: readonly string[], days: readonly (FeedForDate | null | undefined)[]): FeedMeta =>
+  days.some((d) => d?.feed.confirmed === false && d.timetable === current.timetable && dates.includes(d.date)) ? { ...current.feed, confirmed: false } : current.feed;
 
 /** A line's patterns, by direction, longest first. */
 export const patternsOf = (t: Timetable, lineId: string) => t.patterns.filter((p) => p.lineId === lineId);

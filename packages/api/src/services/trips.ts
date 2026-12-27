@@ -146,7 +146,7 @@ function detail(day: FeedForDate, date: string, snap: LiveSnapshot | null, now: 
 /** The next date the trip runs, searching only dates answered by the same timetable (ids are stable only there). */
 async function nextRun(feeds: FeedStore, from: FeedForDate, trip: Trip, date: string) {
   let searchedUntil = date;
-  for (let i = 1, d = addDays(date, 1); i <= NEXT_SEARCH_DAYS && d <= from.timetable.validUntil; i++, d = addDays(d, 1)) {
+  for (let i = 1, d = addDays(date, 1); i <= NEXT_SEARCH_DAYS && (d <= from.timetable.validUntil || from.feed.confirmed === false); i++, d = addDays(d, 1)) {
     const day = await feedIfPublished(feeds, d);
     if (day?.timetable !== from.timetable) break;
     if (day.timetable.runsOn(trip, d)) return { nextDate: d };

@@ -11,7 +11,6 @@ describe("calendar", () => {
     expect(on("2026-12-21")).toEqual(["AU", "BexpU"]);
     expect(on("2026-12-19")).toEqual(["AS"]);
     expect(on("2026-12-20")).toEqual(["ADF"]);
-    expect(on("2027-01-01")).toEqual([]);
     expect(on("2026-09-06")).toEqual([]);
     expect(t.warnings.join("\n")).toMatch(/do not exist, ignored: BexDF/);
   });
@@ -50,7 +49,7 @@ describe("after midnight", () => {
 
   it("says when the previous day is not covered, and fails when the day itself is not", async () => {
     expect((await serviceDays(store(), "2026-09-07")).previous).toBeNull();
-    await expect(serviceDays(store(), "2027-01-01")).rejects.toMatchObject({ code: "TIMETABLE_NOT_PUBLISHED" });
+    await expect(serviceDays(store(), "2027-02-01")).rejects.toMatchObject({ code: "TIMETABLE_NOT_PUBLISHED" });
   });
 
   it("formats times for serviceTimeToEpoch", () => {

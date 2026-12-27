@@ -362,10 +362,10 @@ describe("serving while refreshing", () => {
     const h = hanging(f);
     await h.store.forDate("2026-12-21");
     h.hung.add(CKAN_SHOW);
-    expect(await settled(h.store.forDate("2027-01-04").catch(() => {}))).toBe(true);
+    expect(await settled(h.store.forDate("2027-02-01").catch(() => {}))).toBe(true);
     expect(h.waiting).toEqual([]);
     later(f);
-    const call = h.store.forDate("2027-01-04");
+    const call = h.store.forDate("2027-02-01");
     const outcome = expect(call).rejects.toMatchObject({ code: "TIMETABLE_NOT_PUBLISHED" });
     expect(await settled(call)).toBe(false);
     h.release();

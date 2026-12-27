@@ -38,7 +38,8 @@ export function createServer(api: ApiClient, options: ServerOptions = {}): McpSe
         "pole (\"AAL1\"): get ids with find_stops, as several stops share a name (e.g. opposite sides of a street). Lines are " +
         "the painted number (\"200\", \"3M\", \"ZC\"). Times are Portugal local time. realtime: true is our own estimate from " +
         "the bus's position, not an operator prediction. If timetable.matchesLiveService is false, the buses are not running " +
-        "the published timetable: pass timetable.note on to the user. Pass on notices and uncertain too. realtimeAvailable: false " +
+        "the published timetable: pass timetable.note on to the user. Pass on notices and uncertain too. timetable.confirmed: false means the last timetable has ended and stands " +
+        "in for one not published yet: say the times are not confirmed. realtimeAvailable: false " +
         "means unknown, never \"no buses\"; with realtimePartial: true (or realtime.partial in plans) live data is incomplete, " +
         "so a missing bus proves nothing. Errors " +
         "TIMETABLE_NOT_PUBLISHED and TIMETABLE_UNAVAILABLE do not mean there is no service: say it is unknown.",

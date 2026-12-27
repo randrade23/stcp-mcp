@@ -2,10 +2,10 @@ import { AppError, badRequest, notFound, UpstreamError } from "../../lib/errors.
 import { haversineMeters } from "../../lib/geo.js";
 import { addDays, epochToLisbonIso, epochToLisbonTime, lisbonNow, lisbonToEpoch } from "../../lib/time.js";
 import { lineNameOf, liveAt } from "../departures.js";
-import { type FeedStore, serviceDays, type Stop, type Timetable } from "../feed/index.js";
+import { type FeedForDate, type FeedStore, serviceDays, type Stop, type Timetable } from "../feed/index.js";
 import type { LiveData } from "../live/types.js";
 import { noticeField, type NoticeRef } from "../notices.js";
-import { type TimetableRef, timetableRef } from "../schedule.js";
+import { feedOver, type TimetableRef, timetableRef } from "../schedule.js";
 import { middle, resolvePlace } from "../places.js";
 import { findBackups } from "./backups.js";
 import { arrAt, buildNetwork, depAt, type Network, type NetworkFeeds, walkMetres, walkSeconds, type WalkModel } from "./network.js";
@@ -176,6 +176,9 @@ interface Context {
   t0: number;
   date: string;
   current: Timetable;
+  day: FeedForDate;
+  /** The timetables of the day before, the date itself and the day after, as far as there are any. */
+  days: FeedForDate[];
   matches: boolean | null;
   basis: Omit<Basis, "notices">;
 }
@@ -274,8 +277,9 @@ export class PlannerService {
     // The next morning is a bonus, so it never makes a request wait: if nothing loaded covers it, look for it in the
     // background for later requests (on the feed's last day that may hang on a source for as long as its timeout).
     const tomorrow = addDays(req.date, 1);
-    const next = this.feeds.peek(tomorrow);
-    if (!next) void this.feeds.forDate(tomorrow).catch(() => {});
+    const covering = this.feeds.peek(tomorrow);
+    const next = covering ?? this.feeds.standIn(tomorrow);
+    if (!covering) void this.feeds.forDate(tomorrow).catch(() => {});
 
     let net = this.network({ previous: days.previous, current: days.current, next });
     let t0 = req.after ? lisbonToEpoch(req.date, req.after) / 1000 : req.date === lisbonNow(now).date ? nowS : lisbonToEpoch(req.date, "00:00") / 1000;
@@ -301,6 +305,8 @@ export class PlannerService {
       t0,
       date: req.date,
       current: days.current.timetable,
+      day: days.current,
+      days: [days.previous, days.current, next].filter((d) => d !== null),
       matches,
       basis: {
         date: req.date,
@@ -386,7 +392,8 @@ const closer = (o: PlannerOptions, from: End, dests: End[]): CloserRule & { orig
 function header(c: Context, itineraries: Itinerary[]) {
   const ridden = itineraries.flatMap((it) => it.legs.flatMap((l) => (l.mode === "bus" ? [l.serviceDate] : [])));
   const evening = c.t0 * 1000 < lisbonToEpoch(c.date, "04:00") ? [addDays(c.date, -1)] : [];
-  return { ...c.basis, ...noticeField([c.date, ...evening, ...ridden], c.now) };
+  const timetable = timetableRef(feedOver(c.day, [c.date, ...ridden], c.days), c.matches);
+  return { ...c.basis, timetable, ...noticeField([c.date, ...evening, ...ridden], c.now) };
 }
 
 const noJourneyNote = (o: PlannerOptions) =>

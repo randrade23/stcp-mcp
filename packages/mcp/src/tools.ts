@@ -43,7 +43,8 @@ const END =
 const LIVE =
   "realtime: true rows have estimatedTime and delayMinutes, our own estimate from the bus position (estimateSource " +
   '"position"); realtime: false rows are timetable only. uncertain: true may not happen. If timetable.matchesLiveService is ' +
-  "false, tell the user its note: times without live data may be wrong.";
+  "false, tell the user its note: times without live data may be wrong. " +
+  "timetable.confirmed: false: times from an ended timetable, not confirmed for this date; say so.";
 /** The fleet fills in for a while after the API connects, and stays partial on the fallback source. */
 const PARTIAL_LIVE = "realtimePartial: true means live data is incomplete: a missing bus does not show that it is not running.";
 
