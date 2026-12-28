@@ -1,12 +1,30 @@
 # stcp-mcp
 
-An unofficial MCP server for **STCP**, the city buses of Porto. It answers questions like these:
+An unofficial MCP server for **STCP**, the city buses of Porto.
 
-- which stop is this, and which stops are near a place
-- when the next buses leave a stop, and where they are now
-- what a line's route and timetable are
-- how to get from A to B by STCP bus, and what to do if a bus is late
-- which detours and moved stops are announced
+An AI assistant can't tell you when your next bus leaves unless something gives it the data. STCP's timetable is a file on the city's open-data portal, live bus positions come from a separate feed, and service changes are listed on a web page. On some days the published timetable isn't the one the buses are running. This server reads all three sources, compares the timetable with the buses on the road, and lets the assistant look up the answer.
+
+You can ask things like:
+
+- "When is the next 200 from this stop, and is it late?"
+- "Where are the 500 buses right now?"
+- "How do I get from Trindade to Hospital São João by bus, and what if I miss the first one?"
+- "Are there detours on my line this week?"
+
+**What it does well**
+
+- Estimates arrivals from where the bus is now. In [one 13-minute test](#how-good-are-the-estimates), half of the estimates made 2 to 5 minutes ahead were within 64 seconds.
+- Plans journeys with changes and walking, using live times for buses already on the road.
+- Marks a time as unconfirmed when it comes from an expired timetable, and as uncertain when the timetable doesn't match the buses.
+
+**What it doesn't do**
+
+- Trams (lines 1, 18 and 22), fares and tickets.
+- Street addresses and landmarks. It takes a stop name, a stop id or coordinates.
+- Other operators. See [unir-mcp](https://github.com/randrade23/unir-mcp) for UNIR and [metroporto-mcp](https://github.com/randrade23/metroporto-mcp) for Metro do Porto, or [cp-mcp](https://github.com/randrade23/cp-mcp) for CP trains. Each server plans journeys on its own network only.
+- Hosting. You run it on your own computer or server.
+
+## How it works
 
 ```
 agent ──MCP/stdio or HTTP──▶ packages/mcp ──HTTP──▶ packages/api ──┬─HTTPS─▶ GTFS zip (Porto open data)
@@ -20,8 +38,6 @@ agent ──MCP/stdio or HTTP──▶ packages/mcp ──HTTP──▶ packages
 
 > [!WARNING]
 > **This project is unofficial.** It is not affiliated with or endorsed by STCP, Porto Digital, Transportes Metropolitanos do Porto or the Câmara Municipal do Porto. Arrival estimates are this project's own, not the operator's. Provided as is, without warranty (see [LICENSE](LICENSE)).
-
-Not covered: trams (lines 1, 18 and 22 are not in the feed), fares and tickets, Metro do Porto ([metroporto-mcp](https://github.com/randrade23/metroporto-mcp)), UNIR ([unir-mcp](https://github.com/randrade23/unir-mcp)) and CP trains ([cp-mcp](https://github.com/randrade23/cp-mcp)).
 
 ## Run
 
@@ -54,7 +70,7 @@ By default the MCP server speaks stdio. Set `MCP_TRANSPORT=http` to serve MCP St
 
 ```bash
 STCP_API_URL=http://127.0.0.1:8790 MCP_TRANSPORT=http pnpm --filter @stcp-mcp/mcp dev
-node scripts/smoke.mjs http://127.0.0.1:8795/mcp     # asserts the 10 tools in scripts/expected-tools.json, calls none
+node scripts/smoke.mjs http://127.0.0.1:8795/mcp     # asserts the 11 tools in scripts/expected-tools.json, calls none
 ```
 
 - `POST /mcp` is the MCP endpoint (GET and DELETE answer 405). `GET /healthz` returns `{"ok":true}` and never touches a data source.
@@ -73,7 +89,7 @@ The `Dockerfile` has two targets, built on distroless `nodejs22-debian12:nonroot
 - `ghcr.io/randrade23/stcp-mcp-api`
 - `ghcr.io/randrade23/stcp-mcp-server`
 
-Tags: `sha-<short>`, `latest` (main), and semver on `v*` tags. The packages are private: grant other repositories read access in each package's settings.
+Tags: `sha-<short>`, `latest` (main), and semver on `v*` tags. The published images are private for now, so build them yourself with `docker compose up -d --build`.
 
 `docker-compose.yml` runs both containers with a read-only root filesystem, no capabilities and `no-new-privileges`, and publishes the MCP port on `127.0.0.1` only. Base images are pinned by digest and GitHub Actions by commit. With `STCP_DATA_DIR` set (compose: the `feeds` volume), the API keeps the timetables it holds there, so it can answer after a restart while the portal is down.
 
