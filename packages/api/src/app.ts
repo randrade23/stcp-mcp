@@ -86,7 +86,7 @@ export function createApp(deps: AppDeps = {}) {
   const live = deps.live ?? { snapshot: async (at: number) => emptySnapshot(at) };
   const routeDeps: RouteDeps = { feeds, now, live };
 
-  // Domain routes, one `app.route("/", xRoutes(routeDeps))` each, under its heading (see docs/plan.md).
+  // Domain routes, one `app.route("/", xRoutes(routeDeps))` each, under its heading (see the wiki, "Architecture").
   // Stops and lines:
   app.route("/", networkRoutes(routeDeps));
 
