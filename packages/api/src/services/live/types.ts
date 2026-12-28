@@ -1,6 +1,6 @@
 /**
  * The contract between the live layer and everything that uses it (boards, trips, vehicles, planner).
- * The rules behind the fields are in docs/plan.md, "Live layer". Instants are epoch milliseconds.
+ * The rules behind the fields are in the wiki, "Live data and accuracy". Instants are epoch milliseconds.
  */
 import type { IsoDate, Pattern, Trip } from "../feed/index.js";
 

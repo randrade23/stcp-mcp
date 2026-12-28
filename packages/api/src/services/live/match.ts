@@ -1,6 +1,6 @@
 /**
  * One bus against the timetable: which trip it runs, where on it the bus is, and when it should reach the stops ahead.
- * Pure: the same fix, timetables and clock give the same run. The rules are in docs/plan.md, "Live layer".
+ * Pure: the same fix, timetables and clock give the same run. The rules are in the wiki, "Live data and accuracy".
  */
 import { haversineMeters } from "../../lib/geo.js";
 import { cmp } from "../../lib/text.js";
