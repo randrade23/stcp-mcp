@@ -87,6 +87,12 @@ describe("lines", () => {
     expect((await get("/lines?limit=1")).truncated).toBe(true);
   });
 
+  it("gives every line's colours", async () => {
+    const { lines } = await get("/line-colors");
+    expect(lines.map((l: any) => l.line).sort()).toEqual(["10M", "200", "3M", "ZC"]);
+    expect(lines).toContainEqual({ line: "ZC", color: "#187EC2", textColor: "#FFFFFF" });
+  });
+
   it("gives a line's directions with their stops, on the date asked", async () => {
     const body = await get("/lines/200?date=2026-12-21");
     expect(body).toMatchObject({

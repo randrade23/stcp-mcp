@@ -18,6 +18,7 @@ export const READ_ONLY_TOOLS: ReadonlySet<string> = new Set([
   "plan_trip",
   "plan_trips",
   "get_alerts",
+  "list_line_colors",
 ]);
 
 export interface ServerOptions {

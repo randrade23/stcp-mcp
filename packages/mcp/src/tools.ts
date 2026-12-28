@@ -259,4 +259,15 @@ export const registerTools: RegisterTools = (register, api) => {
     },
     (a) => run(() => api.get("/alerts", { line: a.line, stop: a.stop })),
   );
+
+  register(
+    "list_line_colors",
+    {
+      title: "STCP line colours",
+      description: "Every line's colour and text colour (\"#RRGGBB\", or null when the operator gives none), for drawing lines in a client. Not needed to answer a question.",
+      inputSchema: {},
+      annotations: readOnly,
+    },
+    () => run(() => api.get("/line-colors")),
+  );
 };

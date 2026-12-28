@@ -48,11 +48,12 @@ async function call(name: string, args: Record<string, unknown> = {}): Promise<a
   return JSON.parse(res.text);
 }
 
-describe("the ten tools end to end", () => {
+describe("the tools end to end", () => {
   it("stops and lines", async () => {
     expect((await call("find_stops", { query: "um" })).stops[0].id).toBe("S1");
     expect((await call("find_lines", { query: "bx" })).lines.map((l: any) => l.id)).toContain("Bx");
     expect((await call("get_line", { line: "Bexp" })).line.id).toBe("Bx");
+    expect((await call("list_line_colors")).lines.map((l: any) => l.line)).toContain("Bx");
   });
 
   it("departures, schedule, trip and vehicles without live data", async () => {

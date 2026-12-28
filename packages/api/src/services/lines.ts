@@ -35,6 +35,12 @@ export class LineService {
     private readonly now: () => number = Date.now,
   ) {}
 
+  /** Every line's colours, under the name departures and trips give it. */
+  async colors() {
+    const { timetable: t } = await this.feeds.current();
+    return { lines: t.lines.map((l) => ({ line: l.id, color: l.color, textColor: l.textColor })) };
+  }
+
   /** Lines outlive the timetable: listed from today's feed, or the newest one. */
   async list(p: { query?: string; limit?: number } = {}) {
     const { timetable: t } = await this.feeds.current();
