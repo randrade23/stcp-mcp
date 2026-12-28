@@ -100,7 +100,7 @@ Tags: `sha-<short>`, `latest` (main), and semver on `v*` tags. The packages are 
 
 ## MCP tools
 
-The same ten tools, with the same parameter names, as [unir-mcp](https://github.com/randrade23/unir-mcp). All are read-only and each makes one API call.
+The same tools, with the same parameter names, as [unir-mcp](https://github.com/randrade23/unir-mcp). All are read-only and each makes one API call.
 
 | Tool | Parameters | What it does |
 |---|---|---|
@@ -114,6 +114,7 @@ The same ten tools, with the same parameter names, as [unir-mcp](https://github.
 | `plan_trip` | `from`, `to`, `date?`, `after?`, `maxTransfers?` (0-3, default 2), `maxWalk?` (0-2000 m), `limit?` (1-10) | A to B, with changes and walking; live times from now on. |
 | `plan_trips` | as `plan_trip`, with `to` an array of 1 to 12 destinations | One origin to several destinations in one call. |
 | `get_alerts` | `line?`, `stop?` | Current and upcoming service changes. |
+| `list_line_colors` | none | Every line's colour and text colour (`#RRGGBB`, or null when the feed gives none), for a client to draw lines in. No other tool answer needs it. |
 
 The MCP server's `get_departures` answer is compact: no internal ids, line colours or per-row null and false values. The REST API answers in full.
 
@@ -187,6 +188,7 @@ Timetable and positions: STCP, Câmara Municipal do Porto and Porto Digital. CC0
 GET /stops?query=&near=lat,lon|stop&radius=&limit=
 GET /stops/:id
 GET /lines?query=&limit=
+GET /line-colors
 GET /lines/:line?date=
 GET /stops/:id/departures?date=&after=HH:mm&line=&limit=
 GET /lines/:line/schedule?date=&direction=0|1&stop=&compact=1

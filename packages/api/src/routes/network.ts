@@ -44,6 +44,7 @@ export function networkRoutes({ feeds, now }: RouteDeps): Hono {
     noMunicipality(q.municipality);
     return c.json(await lines.list({ query: q.query, limit: q.limit }));
   });
+  routes.get("/line-colors", async (c) => c.json(await lines.colors()));
   routes.get("/lines/:line", zValidator("query", dateQuery, validationHook), async (c) =>
     c.json(await lines.get(c.req.param("line"), dateParam(c.req.valid("query").date, now()))),
   );

@@ -46,6 +46,7 @@ describe("each tool makes one GET with its parameters", () => {
     ["find_stops", { query: "são bento", near: "41.1,-8.6", radius: 300, limit: 4 }, "/stops?query=s%C3%A3o+bento&near=41.1%2C-8.6&radius=300&limit=4"],
     ["find_stops", { query: "a" }, "/stops?query=a"],
     ["find_lines", {}, "/lines"],
+    ["list_line_colors", {}, "/line-colors"],
     ["find_lines", { query: "bolhão", limit: 5 }, "/lines?query=bolh%C3%A3o&limit=5"],
     ["get_line", { line: "ZC", date: "today" }, "/lines/ZC?date=today"],
     ["get_departures", { stop: "AAL1" }, "/stops/AAL1/departures"],

@@ -8,5 +8,6 @@
   "get_vehicles",
   "plan_trip",
   "plan_trips",
-  "get_alerts"
+  "get_alerts",
+  "list_line_colors"
 ]
