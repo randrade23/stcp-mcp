@@ -97,6 +97,26 @@ describe("24 and 25 December", () => {
   });
 });
 
+describe("New Year's Eve", () => {
+  const at = (iso: string) => Date.parse(iso);
+
+  it("marks the lines whose terminal moves from 18:00, and only informs about the others", () => {
+    expect(uncertain("200-hol-noon", "2026-12-31")).toBe(false);
+    expect(uncertain("200-hol-eve", "2026-12-31")).toBe(true);
+    expect(uncertain("1M-sun-early", "2027-01-01")).toBe(true);
+    expect(uncertain("200-sun-noon", "2027-01-01")).toBe(false);
+    expect(uncertain("900-hol-eve", "2026-12-31")).toBe(false);
+  });
+
+  it("is on both days, not the day before, and goes away at 08:00", () => {
+    const shows = (date: string, now: string) => noticesFor([date], at(now)).some((n) => n.text.startsWith("Passagem de ano"));
+    expect(shows("2026-12-30", "2026-12-30T12:00:00Z")).toBe(false);
+    expect(shows("2026-12-31", "2026-12-30T12:00:00Z")).toBe(true);
+    expect(shows("2027-01-01", "2027-01-01T07:59:00Z")).toBe(true);
+    expect(shows("2027-01-01", "2027-01-01T08:00:00Z")).toBe(false);
+  });
+});
+
 describe("what answers carry", () => {
   it("gives the notice for the dates it is about", () => {
     expect(noticesFor(["2026-12-15", "2026-12-16"], NOW)).toEqual([REF]);
@@ -113,6 +133,8 @@ describe("what answers carry", () => {
 describe("the data", () => {
   it("is valid, and mistakes in it are refused", () => {
     expect(() => validateNotices(NOTICES)).not.toThrow();
+    // transportai cuts longer texts.
+    for (const n of NOTICES.filter((x) => x.period)) expect(n.text.length, n.id).toBeLessThanOrEqual(500);
     const rule = { from: "2026-12-31", until: "2026-12-31", callsAfter: "20:00" };
     const good: Notice = { id: "x", sourceUrl: "https://example.org/n", publishedAt: "2026-12-01", text: "t", rules: [rule] };
     expect(() => validateNotices([good])).not.toThrow();
