@@ -98,11 +98,12 @@ All the tools only read data.
 | Data | Source | Licence |
 |---|---|---|
 | Timetable, stops and lines | [STCP timetable on Porto's open-data portal](https://dadosabertos.cm-porto.pt/dataset/horarios-paragens-e-rotas-stcp) | CC0 |
-| Live bus positions | Porto Digital's public feed | None stated |
-| Live bus positions (backup) | [Bus locations on Porto's open-data portal](https://dadosabertos.cm-porto.pt/dataset/urban-platform-bus-location) | CC0 |
+| Live bus positions, from two Porto Digital feeds | [Bus locations on Porto's open-data portal](https://dadosabertos.cm-porto.pt/dataset/urban-platform-bus-location) | CC0, as listed on the portal for the backup feed |
 | Service changes | [STCP's website](https://stcp.pt/pt/alteracoes-de-servico) | None stated |
 
 Arrival estimates are this project's own, not STCP's. Thanks to STCP, the Câmara Municipal do Porto and Porto Digital for the timetable and position data.
+
+**EU open data rules.** [Regulation (EU) 2017/1926](https://eur-lex.europa.eu/eli/reg_del/2017/1926/oj/eng), [updated in 2024](https://eur-lex.europa.eu/eli/reg_del/2024/490/oj/eng), requires transport operators to share timetables and fares, and in stages live delays and cancellations, for others to reuse. Licence terms may restrict that reuse as little as possible. In Portugal, this data is shared through the [National Access Point](https://nap-portugal.imt-ip.pt/nap/home). STCP's timetable and live bus positions are on Porto's open-data portal, under CC0.
 
 ## Licence
 
