@@ -8,10 +8,10 @@ import { feedZip, standard } from "./helpers.js";
 const list = vi.hoisted(() => {
   const base = { sourceUrl: "https://example.org/n", publishedAt: "2026-12-18" };
   return [
-    { ...base, id: "strike", text: "Greve total.", period: { from: "2026-12-30T04:00", until: "2027-01-02T04:00", uncertain: true } },
-    { ...base, id: "partial", text: "Greve parcial.", period: { from: "2027-01-02T04:00", until: "2027-01-09T04:00" } },
-    { ...base, id: "works", text: "Obras na linha Bx.", period: { from: "2026-12-22T06:35", until: "2026-12-22T12:00", uncertain: true, lines: ["Bx"] } },
-    { ...base, id: "morning", text: "Obras de manhã.", period: { from: "2026-12-23T06:02", until: "2026-12-23T06:04", uncertain: true } },
+    { ...base, id: "strike", text: "Greve total.", textEn: "Full strike.", period: { from: "2026-12-30T04:00", until: "2027-01-02T04:00", uncertain: true } },
+    { ...base, id: "partial", text: "Greve parcial.", textEn: "Partial strike.", period: { from: "2027-01-02T04:00", until: "2027-01-09T04:00" } },
+    { ...base, id: "works", text: "Obras na linha Bx.", textEn: "Works on line Bx.", period: { from: "2026-12-22T06:35", until: "2026-12-22T12:00", uncertain: true, lines: ["Bx"] } },
+    { ...base, id: "morning", text: "Obras de manhã.", textEn: "Morning works.", period: { from: "2026-12-23T06:02", until: "2026-12-23T06:04", uncertain: true } },
   ];
 });
 vi.mock("../src/services/notices-data.js", () => ({ NOTICES: list }));

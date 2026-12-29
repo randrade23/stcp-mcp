@@ -49,13 +49,18 @@ export interface Notice {
   publishedAt: IsoDate;
   /** Portuguese, in our own words. */
   text: string;
+  /** The same in English, also in our own words. Names of lines, stations and places stay as they are. */
+  textEn: string;
   /** At least one of the two. */
   period?: NoticePeriod;
   rules?: readonly NoticeRule[];
 }
 
 /** What answers carry. */
-export type NoticeRef = Pick<Notice, "text" | "sourceUrl" | "publishedAt">;
+export type NoticeRef = Pick<Notice, "text" | "textEn" | "sourceUrl" | "publishedAt">;
+
+/** transportai cuts longer texts. */
+export const MAX_TEXT = 500;
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const TIME = /^([0-3]\d|4[0-7]):[0-5]\d$/;
@@ -73,12 +78,13 @@ export function validateNotices(list: readonly Notice[]): void {
   };
   const isDate = (d: string) => DATE.test(d) && new Date(`${d}T00:00:00Z`).toJSON()?.startsWith(d);
   for (const n of list) {
-    keys(n, ["id", "sourceUrl", "publishedAt", "text", "period", "rules"], n.id);
+    keys(n, ["id", "sourceUrl", "publishedAt", "text", "textEn", "period", "rules"], n.id);
     check(n.id && !ids.has(n.id), `missing or repeated id "${n.id}"`);
     ids.add(n.id);
     check(URL.canParse(n.sourceUrl) && n.sourceUrl.startsWith("https://"), `${n.id}: sourceUrl`);
     check(isDate(n.publishedAt), `${n.id}: publishedAt`);
     check(n.text.trim(), `${n.id}: text`);
+    check(n.textEn?.trim() && n.textEn.length <= MAX_TEXT, `${n.id}: textEn must have 1 to ${MAX_TEXT} characters`);
     check(n.period || n.rules?.length, `${n.id}: neither a period nor rules`);
     if (n.period) {
       const { from, until, uncertain, lines } = n.period;
@@ -168,7 +174,7 @@ export const uncertainFlag = (trip: Trip, serviceDate: IsoDate, index: number): 
 export function noticesFor(dates: Iterable<IsoDate>, now: number): NoticeRef[] {
   const all = [...new Set(dates)];
   const current = new Set(PERIODS.filter((p) => p.untilMs > now && all.some((d) => touches(p, d))).map((p) => p.notice));
-  return NOTICES.filter((n) => current.has(n) || n.rules?.some((r) => all.some((d) => d >= r.from && d <= r.until))).map(({ text, sourceUrl, publishedAt }) => ({ text, sourceUrl, publishedAt }));
+  return NOTICES.filter((n) => current.has(n) || n.rules?.some((r) => all.some((d) => d >= r.from && d <= r.until))).map(({ text, textEn, sourceUrl, publishedAt }) => ({ text, textEn, sourceUrl, publishedAt }));
 }
 
 /** `{notices: [...]}` when there is one, else nothing: spread it into an answer. */

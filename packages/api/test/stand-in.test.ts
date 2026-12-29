@@ -12,7 +12,7 @@ import { type Fake, feedFiles, feedZip, NEWEST, standard } from "./helpers.js";
 
 // The real strikes and holiday notices of these days have tests of their own.
 vi.mock("../src/services/notices-data.js", () => ({
-  NOTICES: [{ id: "strike", sourceUrl: "https://example.org/n", publishedAt: "2026-12-18", text: "Greve.", period: { from: "2027-01-04T04:00", until: "2027-01-05T04:00", uncertain: true } }],
+  NOTICES: [{ id: "strike", sourceUrl: "https://example.org/n", publishedAt: "2026-12-18", text: "Greve.", textEn: "Strike.", period: { from: "2027-01-04T04:00", until: "2027-01-05T04:00", uncertain: true } }],
 }));
 
 beforeEach(() => {

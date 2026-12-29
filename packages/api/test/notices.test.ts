@@ -46,7 +46,7 @@ const t: Timetable = parseFeed(zip);
 
 const uncertain = (id: string, date: string) => uncertainFrom(t.trip(id)!, date) === 0;
 const [notice] = NOTICES;
-const REF = { text: notice!.text, sourceUrl: notice!.sourceUrl, publishedAt: "2026-12-16" };
+const REF = { text: notice!.text, textEn: notice!.textEn, sourceUrl: notice!.sourceUrl, publishedAt: "2026-12-16" };
 
 describe("school holidays", () => {
   it("marks the school-day service from 16 December, from the 21st in Gaia, up to 4 January", () => {
@@ -136,10 +136,13 @@ describe("the data", () => {
     // transportai cuts longer texts.
     for (const n of NOTICES.filter((x) => x.period)) expect(n.text.length, n.id).toBeLessThanOrEqual(500);
     const rule = { from: "2026-12-31", until: "2026-12-31", callsAfter: "20:00" };
-    const good: Notice = { id: "x", sourceUrl: "https://example.org/n", publishedAt: "2026-12-01", text: "t", rules: [rule] };
+    const good: Notice = { id: "x", sourceUrl: "https://example.org/n", publishedAt: "2026-12-01", text: "t", textEn: "t", rules: [rule] };
     expect(() => validateNotices([good])).not.toThrow();
     const bad: object[] = [
       { ...good, sourceUrl: "nope" },
+      { ...good, textEn: undefined },
+      { ...good, textEn: " " },
+      { ...good, textEn: "x".repeat(501) },
       { ...good, publishedAt: "2026-02-30" },
       { ...good, rules: [] },
       { ...good, rules: [{ ...rule, callsAfter: "8pm" }] },
