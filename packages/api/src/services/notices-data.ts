@@ -12,6 +12,11 @@ import type { Notice } from "./notices.js";
 const GAIA = ["900", "901", "902", "903", "904", "905", "906", "907"];
 /** The night lines announced for the early hours of 25 December. */
 const NIGHT = ["1M", "3M", "4M", "5M", "7M", "10M"];
+/** Lines whose central terminal moves on New Year's Eve, or (11M) a night line the announcement does not name. */
+const NEW_YEAR = [
+  ...["200", "201", "202", "207", "208", "300", "301", "302", "303", "304", "305", "400", "501", "600", "703", "801", "901", "904", "905", "906"],
+  ...["1M", "2M", "3M", "4M", "5M", "7M", "8M", "9M", "10M", "11M", "12M", "13M"],
+];
 /** How the feed's ids for a school-day service start, e.g. "UTIL ESCOLAR:FLUXO 3 20261210". */
 const SCHOOL_DAY = "UTIL ESCOLAR";
 
@@ -33,5 +38,16 @@ export const NOTICES: readonly Notice[] = [
       { from: "2026-12-24", until: "2026-12-24", service: "SABADO", callsAfter: "19:30" },
       { from: "2026-12-25", until: "2026-12-25", exceptLines: NIGHT, startBefore: "07:00" },
     ],
+  },
+  {
+    id: "passagem-de-ano-2026",
+    sourceUrl: "https://stcp.pt/pt/noticias/stcp-mobiliza-operacao-especial-para-assegurar-transporte-durante-toda-a-noite-de-ano-novo",
+    publishedAt: "2026-12-28",
+    text:
+      "Passagem de ano: das 18h00 de 31 de dezembro às 08h00 de 1 de janeiro, muitas linhas mudam de término no centro do Porto (lista na página da STCP). " +
+      "Das 21h00 às 00h30 há reforço nas linhas 600 (de 12 em 12 min), 701 e 702 (15), 501 e 502 (25), 200, 305, 602, 700, 800 e 801 (30). " +
+      "Das 00h30 às 06h00 circulam as linhas 1M, 2M, 3M, 4M, 5M, 7M, 8M, 9M, 12M e 13M. " +
+      "Elétricos 1 e 18 no horário habitual; o 22 termina mais cedo, sem hora indicada.",
+    period: { from: "2026-12-31T18:00", until: "2027-01-01T08:00", uncertain: true, lines: NEW_YEAR },
   },
 ];
