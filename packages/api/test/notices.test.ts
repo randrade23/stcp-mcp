@@ -100,12 +100,33 @@ describe("24 and 25 December", () => {
 describe("New Year's Eve", () => {
   const at = (iso: string) => Date.parse(iso);
 
-  it("marks the lines whose terminal moves from 18:00, and only informs about the others", () => {
+  it("marks the lines whose terminal moves from 18:00, and leaves the day alone", () => {
     expect(uncertain("200-hol-noon", "2026-12-31")).toBe(false);
     expect(uncertain("200-hol-eve", "2026-12-31")).toBe(true);
     expect(uncertain("1M-sun-early", "2027-01-01")).toBe(true);
     expect(uncertain("200-sun-noon", "2027-01-01")).toBe(false);
-    expect(uncertain("900-hol-eve", "2026-12-31")).toBe(false);
+    expect(uncertain("900-hol-eve", "2026-12-31")).toBe(true);
+    expect(uncertain("900-hol-noon", "2026-12-31")).toBe(false);
+  });
+
+  it("runs the 31st as a Saturday and the 1st as a holiday, only where the feed has a weekday", () => {
+    const dates: [string, string][] = [["20261226", SATURDAY], ["20261227", SUNDAY], ["20261230", SCHOOL], ["20261231", SCHOOL], ["20270101", SCHOOL]];
+    const services = (zipDates: [string, string][], date: string) => [...parseFeed(feedZip({ files: files(zipDates) })).servicesOn(date)];
+    expect(services(dates, "2026-12-30")).toEqual([SCHOOL]);
+    expect(services(dates, "2026-12-31")).toEqual([SATURDAY]);
+    expect(services(dates, "2027-01-01")).toEqual([SUNDAY]);
+    // A corrected feed is left alone, and so is one without the other day.
+    expect(services([["20261226", SCHOOL], ["20261231", SUNDAY]], "2026-12-31")).toEqual([SUNDAY]);
+    expect(services([["20261230", SCHOOL], ["20261231", SCHOOL]], "2026-12-31")).toEqual([SCHOOL]);
+  });
+
+  it("marks the lines diverted for the concerts, only in their hours", () => {
+    expect(uncertain("200-sat-eve", "2027-01-02")).toBe(true);
+    expect(uncertain("200-sat-noon", "2027-01-02")).toBe(false);
+    expect(uncertain("200-sat-late", "2027-01-02")).toBe(false);
+    expect(uncertain("900-sat-eve", "2027-01-02")).toBe(false);
+    expect(noticesFor(["2027-01-02"], at("2027-01-01T12:00:00Z")).map((n) => n.text).join()).toContain("a 2 de janeiro");
+    expect(noticesFor(["2027-01-02"], at("2027-01-02T21:00:00Z")).map((n) => n.text).join()).not.toContain("Concertos");
   });
 
   it("is on both days, not the day before, and goes away at 08:00", () => {
@@ -145,6 +166,8 @@ describe("the data", () => {
       { ...good, rules: [{ ...rule, callsAfter: "8pm" }] },
       { ...good, rules: [{ ...rule, until: "2026-12-30" }] },
       { ...good, rules: [{ ...rule, lastStart: "20:00" }] },
+      { ...good, days: [{ date: "2026-12-31", as: "2026-12-26" }] },
+      { ...good, days: [{ date: "2026-12-31", as: "2026-12-31", service: "UTIL" }] },
     ];
     for (const n of bad) expect(() => validateNotices([n as Notice]), JSON.stringify(n)).toThrow("Invalid service notice");
     expect(() => validateNotices([good, good])).toThrow("repeated id");
