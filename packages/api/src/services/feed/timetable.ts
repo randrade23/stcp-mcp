@@ -3,6 +3,7 @@ import { haversineMeters } from "../../lib/geo.js";
 import type { ServiceCalendar } from "./calendar.js";
 import { standInDay } from "./stand-in.js";
 import type { Call, Fare, IsoDate, Line, Pattern, Stop, Transfer, Trip } from "./types.js";
+import { announcedDay } from "../notices.js";
 
 export interface TimetableData {
   stops: Stop[];
@@ -190,6 +191,15 @@ export class Timetable {
     return date > this.validUntil ? standInDay(date, this.validFrom, this.validUntil, (d) => this.calendar.on(d)) : null;
   }
 
+  /** The services the feed has on a date, or those of the day a notice says it runs as (see ../notices.ts). */
+  private published(date: IsoDate): ReadonlySet<string> {
+    const own = this.calendar.on(date);
+    const day = announcedDay(date);
+    if (!day || !this.covers(day.as) || ![...own].some((s) => s.startsWith(day.service))) return own;
+    const other = this.calendar.on(day.as);
+    return other.size ? other : own;
+  }
+
   /**
    * Service ids running on a date. After the timetable's end: those of the day that
    * stands in for it (see stand-in.ts), which only `FeedStore.standIn` may answer with. Empty before its start.
@@ -198,7 +208,7 @@ export class Timetable {
     let s = this.servicesByDate.get(date);
     if (!s) {
       const day = this.covers(date) ? date : this.standInFor(date);
-      s = day ? this.calendar.on(day) : new Set();
+      s = day ? this.published(day) : new Set();
       if (this.servicesByDate.size >= 32) this.servicesByDate.delete(this.servicesByDate.keys().next().value!);
       this.servicesByDate.set(date, s);
     }
