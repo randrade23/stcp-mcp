@@ -6,3 +6,4 @@ dist/
 .logs/
 .claude/worktrees/
 *.zip
+/npm/LICENSE
