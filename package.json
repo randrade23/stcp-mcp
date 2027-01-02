@@ -18,9 +18,12 @@
     "build": "pnpm -r build",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
-    "feed-check": "pnpm --filter @stcp-mcp/api exec tsx ../../scripts/feed-check.ts"
+    "feed-check": "pnpm --filter @stcp-mcp/api exec tsx ../../scripts/feed-check.ts",
+    "build:npm": "node scripts/build-npm.mjs",
+    "test:npm": "pnpm build:npm && node scripts/smoke-npm.mjs"
   },
   "devDependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2"
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "esbuild": "0.28.2"
   }
 }

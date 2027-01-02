@@ -18,11 +18,12 @@ export class ApiClient {
   constructor(
     private readonly baseUrl: string,
     private readonly token?: string,
+    private readonly fetchImpl: (url: string, init?: RequestInit) => Promise<Response> = fetch,
   ) {}
 
   /** Whether the API container answers its own /healthz (local: it never touches the operator's service). */
   async ping(timeoutMs = 2_000): Promise<void> {
-    const res = await fetch(this.baseUrl.replace(/\/$/, "") + "/healthz", { signal: AbortSignal.timeout(timeoutMs) });
+    const res = await this.fetchImpl(this.baseUrl.replace(/\/$/, "") + "/healthz", { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw new Error(`API /healthz answered ${res.status}`);
   }
 
@@ -35,7 +36,7 @@ export class ApiClient {
     if (this.token) headers.Authorization = `Bearer ${this.token}`;
     let res: Response;
     try {
-      res = await fetch(this.baseUrl.replace(/\/$/, "") + path, { headers, signal: AbortSignal.timeout(60_000) });
+      res = await this.fetchImpl(this.baseUrl.replace(/\/$/, "") + path, { headers, signal: AbortSignal.timeout(60_000) });
     } catch (err) {
       throw new ApiError(0, "API_UNREACHABLE", `Could not reach the stcp-mcp API at ${this.baseUrl}: ${String(err)}`);
     }
